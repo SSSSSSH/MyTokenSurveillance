@@ -29,7 +29,7 @@ backend/
     deepseek.py          stub
     tuziapi.py           stub
     antigravity.py       real (always errors - see "Known limitations")
-    github_copilot.py    stub
+    github_copilot.py    real (via `gh api /copilot_internal/user`; needs `gh auth login`)
     vpn_traffic.py       stub
 frontend/
   index.html          6-card grid page
@@ -112,7 +112,7 @@ See `.env.example` for the full, authoritative list. Summary:
 | `DEEPSEEK_API_KEY` | DeepSeek collector credentials |
 | `TUZIAPI_API_KEY` | TuziAPI collector credentials |
 | `ANTIGRAVITY_API_KEY`, `ANTIGRAVITY_COOKIE` | Antigravity collector credentials |
-| `GITHUB_COPILOT_TOKEN` | GitHub PAT, scope `read:org`/`manage_billing:copilot` -- reserved, currently unused (see "Known limitations") |
+| `GITHUB_COPILOT_TOKEN` | No longer used -- Copilot auth comes from the `gh` CLI login (see "Known limitations") |
 | `VPN_TRAFFIC_BASE_URL`, `VPN_TRAFFIC_COOKIE`, `VPN_TRAFFIC_USERNAME`, `VPN_TRAFFIC_PASSWORD` | jxdy.top VPN panel credentials |
 
 `.env` is gitignored -- never commit real credentials. Only `.env.example`
@@ -200,22 +200,31 @@ minimal worked example to replace with a real implementation.
   documents a usage endpoint later; see the TODO at the top of
   `backend/collectors/antigravity.py`.
 
-- **GitHub Copilot collector has no real data source.**
-  `backend/collectors/github_copilot.py` is implemented (not a stub) but
-  always returns `status: "error"`, because GitHub has no documented REST
-  API for an individual/personal account to read its own Copilot
-  premium-request quota or usage. GitHub's only Copilot usage/billing REST
-  endpoints (`GET /orgs/{org}/copilot/metrics/...` and
-  `GET /enterprises/{enterprise}/copilot/metrics/...`) are org- and
-  enterprise-scoped: they report usage aggregated across all seats and
-  require an org owner / billing manager / enterprise admin token with the
-  `read:org` or `manage_billing:copilot` scope -- there is no `/user/...`
-  equivalent, and these endpoints cannot answer "what's left on my own
-  Individual/Pro subscription". That number is only shown in the GitHub
-  web UI and in IDE Copilot usage indicators.
-  **Manual workaround:** check remaining premium requests at
-  [github.com/settings/billing](https://github.com/settings/billing), or
-  in your editor's Copilot status/usage indicator. `GITHUB_COPILOT_TOKEN`
-  remains reserved in `.env.example` in case GitHub ships a per-user quota
-  endpoint later; see the TODO and research notes at the top of
-  `backend/collectors/github_copilot.py`.
+- **GitHub Copilot collector requires the `gh` CLI to be logged in.**
+  `backend/collectors/github_copilot.py` reads your own Copilot
+  premium-request quota by shelling out to the official GitHub CLI:
+  `gh api /copilot_internal/user`. That endpoint is the same undocumented
+  internal endpoint the real GitHub Copilot clients (and Orca) call; it is
+  *not* part of GitHub's documented REST API (the documented
+  `/orgs/...` and `/enterprises/.../copilot/metrics` endpoints are
+  org/enterprise billing reports and cannot report an individual
+  subscription's remaining quota), so GitHub could change or remove it
+  without notice -- the collector fails closed with a clear `error` status
+  instead of reporting a guessed number. Auth uses your existing `gh` CLI
+  login (or `GH_TOKEN` / `GITHUB_TOKEN` if you exported one); no token is
+  stored in `.env` (`GITHUB_COPILOT_TOKEN` is no longer needed).
+  Status on this machine: `gh` v2.108.0 is **installed**, but
+  `gh auth status` reports "You are not logged into any GitHub hosts", so
+  the card currently shows `status: "error"` telling you to run
+  `gh auth login`.
+  **Manual step (one-time):** run `gh auth login` in a terminal and finish
+  the interactive browser/device flow with your own GitHub account. (If
+  `gh` is ever missing: `winget install --id GitHub.cli`, then
+  `gh auth login`.) After that the card shows remaining premium requests
+  (unit `requests`) and updates automatically on every poll. The parser
+  accepts the expected `quota_snapshots.premium_interactions` shape
+  (`remaining`, `quota_remaining`, or `entitlement` *
+  `percent_remaining`) and was tested against fixtures; the live response
+  had not been inspected yet because the login step was still pending at
+  implementation time. See the docstring at the top of
+  `backend/collectors/github_copilot.py` for details.
