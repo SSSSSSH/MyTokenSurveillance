@@ -23,7 +23,14 @@ $VenvPython = Join-Path $VenvPath "Scripts\python.exe"
 
 if (-not (Test-Path $VenvPython)) {
     Write-Host "Creating virtual environment in .venv ..."
-    python -m venv $VenvPath 2>$null
+    try {
+        python -m venv $VenvPath 2>$null
+    } catch {
+        # `python -m venv` failing (e.g. no venv module) throws a terminating
+        # NativeCommandError under $ErrorActionPreference = "Stop" even with
+        # stderr redirected -- swallow it here so the system-python fallback
+        # below still runs instead of aborting the whole script.
+    }
 }
 
 if (Test-Path $VenvPython) {
