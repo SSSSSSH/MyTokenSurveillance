@@ -25,7 +25,7 @@ backend/
   collectors/
     base.py            CollectorResult dataclass + ok_result()/error_result() helpers
     __init__.py         COLLECTORS registry + run_collector_safely() safety wrapper
-    codex.py             stub
+    codex.py             real (drives `codex` CLI under ConPTY for /status quota)
     deepseek.py          stub
     tuziapi.py           stub
     antigravity.py       real (drives `agy` CLI under ConPTY for /usage quota)
@@ -108,7 +108,7 @@ See `.env.example` for the full, authoritative list. Summary:
 | `POLL_INTERVAL_MINUTES` | How often all collectors are polled (default 5) |
 | `CACHE_FILE_PATH` | Path to the on-disk snapshot cache mirror |
 | `HOST`, `PORT` | Where uvicorn binds (used by start.ps1 / start.bat) |
-| `CODEX_API_KEY`, `CODEX_SESSION_COOKIE` | Codex collector credentials |
+| `CODEX_API_KEY`, `CODEX_SESSION_COOKIE` | Unused/reserved for back-compat; the Codex collector drives the local `codex` CLI and needs no env vars |
 | `DEEPSEEK_API_KEY` | DeepSeek collector credentials |
 | `TUZIAPI_API_KEY` | TuziAPI collector credentials |
 | `ANTIGRAVITY_API_KEY`, `ANTIGRAVITY_COOKIE` | Unused/reserved for back-compat; the Antigravity collector drives the local `agy` CLI and needs no env vars |
@@ -166,23 +166,45 @@ minimal worked example to replace with a real implementation.
 
 ## Known limitations
 
-- **Codex collector has no real data source.** `backend/collectors/codex.py`
-  is implemented (not a stub) but always returns `status: "error"`, because
-  there is no reliable, documented public API for a personal/ChatGPT-plan
-  Codex CLI user's remaining usage/quota. OpenAI's only public usage API
-  (the Admin API `/v1/organization/usage/*` endpoints) covers org-level
-  pay-as-you-go API billing, requires a separate Admin API key, and doesn't
-  apply to ChatGPT-plan-based Codex usage (the common case -- Codex
-  authenticates via a ChatGPT account login, not an `OPENAI_API_KEY`). The
-  percentages shown in the Codex CLI/IDE come from an internal, undocumented
-  ChatGPT backend call tied to the live session; this project intentionally
-  does not reverse-engineer and depend on that. A local scan of this
-  machine's `~/.codex` state also found no cached quota value, only
-  bookkeeping of *when* the UI last tried to fetch one.
-  **Manual workaround:** check usage in the ChatGPT/Codex app under
-  Settings > Usage, or watch the usage indicator in the Codex CLI/IDE UI.
-  See the TODO and research notes at the top of `backend/collectors/codex.py`
-  if a public endpoint is ever documented.
+- **Codex collector drives the local `codex` CLI under ConPTY (no HTTP API).**
+  `backend/collectors/codex.py` is a real collector: there is no documented
+  public HTTP API for a personal/ChatGPT-plan Codex CLI user's remaining
+  usage/quota (OpenAI's only public usage API is the org-level,
+  pay-as-you-go Admin API, and the percentages shown in the CLI/IDE come
+  from an internal, undocumented ChatGPT backend call tied to the live
+  session). The collector therefore launches the real `codex` CLI binary
+  found on `PATH` (`command -v codex`; on this machine the npm global
+  `@openai/codex` install, from which it resolves and runs the native
+  `codex.exe` directly) in a hidden Windows pseudo-terminal (ConPTY via
+  the `pywinpty` package), waits for the interactive prompt, and types the
+  `/status` slash command as if by a human. (`/usage` in codex-cli 0.180.0
+  opens an analytics menu that does not show the current remaining quota;
+  `/status` is the panel that renders `Monthly limit: [bar] 95% left
+  (resets 16:42 on 13 Jan)` -- or the 5h / weekly limit lines on paid
+  plans.) It strips ANSI/VT escape codes from the rendered panel and
+  parses the `NN% left` line(s), reporting the lowest percent remaining
+  across the displayed windows (unit `%`; live reading on this account:
+  `95% left` on the monthly limit, 2026-12-24). A fresh CLI process often
+  answers the first `/status` with "refresh requested; run /status again
+  shortly.", so the collector closes the panel and re-runs `/status` once
+  the background refresh finishes. A poll takes ~4s on this machine and is
+  capped at 15s; the PTY/`codex` process is always terminated afterwards
+  (with a `taskkill /T /F` fallback) so nothing is left running. `raw`
+  carries the parsed limit lines, reset text, and a snippet of the rendered
+  panel.
+  **Limitations / risks:** requires the `codex` CLI installed and logged in
+  on the same machine/account as the backend process (it reads the user's
+  real `~/.codex` state and may refresh/write the CLI's OAuth session); it
+  spawns a full interactive Codex process every poll (~4s) and depends on
+  the CLI's TUI text staying parseable -- a future CLI update that changes
+  the `/status` wording/layout will break parsing, in which case the
+  collector returns `status: "error"` with a captured-output snippet for
+  diagnosis. A hard crash/kill of the backend between spawn and cleanup
+  could leave a `codex.exe` behind (normal success/error/timeout paths
+  terminate it in `finally`). `pywinpty`/ConPTY is Windows-only, so on
+  other platforms the collector returns a clear error.
+  `CODEX_API_KEY` / `CODEX_SESSION_COOKIE` remain reserved/unused in
+  `.env.example`; no env vars are needed.
 
 - **Antigravity collector drives the local `agy` CLI (no HTTP API).**
   `backend/collectors/antigravity.py` is a real collector: Antigravity has

@@ -33,7 +33,7 @@
   // A source with no entry here is never flagged for being low (only
   // for an error status). Units must match what each collector reports.
   const LOW_BALANCE_THRESHOLDS = {
-    codex: 5, // USD
+    codex: 5, // % remaining (from `codex` /status panel via PTY)
     deepseek: 5, // USD
     tuziapi: 10, // USD
     antigravity: 20, // % remaining (from `agy` /usage panel)
