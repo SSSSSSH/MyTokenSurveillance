@@ -36,7 +36,7 @@
     codex: 5, // USD
     deepseek: 5, // USD
     tuziapi: 10, // USD
-    antigravity: 20, // credits
+    antigravity: 20, // % remaining (from `agy` /usage panel)
     github_copilot: 25, // requests remaining
     vpn_traffic: 10, // GB remaining
   };

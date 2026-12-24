@@ -28,7 +28,7 @@ backend/
     codex.py             stub
     deepseek.py          stub
     tuziapi.py           stub
-    antigravity.py       real (always errors - see "Known limitations")
+    antigravity.py       real (drives `agy` CLI under ConPTY for /usage quota)
     github_copilot.py    real (via `gh api /copilot_internal/user`; needs `gh auth login`)
     vpn_traffic.py       stub
 frontend/
@@ -111,7 +111,7 @@ See `.env.example` for the full, authoritative list. Summary:
 | `CODEX_API_KEY`, `CODEX_SESSION_COOKIE` | Codex collector credentials |
 | `DEEPSEEK_API_KEY` | DeepSeek collector credentials |
 | `TUZIAPI_API_KEY` | TuziAPI collector credentials |
-| `ANTIGRAVITY_API_KEY`, `ANTIGRAVITY_COOKIE` | Antigravity collector credentials |
+| `ANTIGRAVITY_API_KEY`, `ANTIGRAVITY_COOKIE` | Unused/reserved for back-compat; the Antigravity collector drives the local `agy` CLI and needs no env vars |
 | `GITHUB_COPILOT_TOKEN` | No longer used -- Copilot auth comes from the `gh` CLI login (see "Known limitations") |
 | `VPN_TRAFFIC_BASE_URL`, `VPN_TRAFFIC_COOKIE`, `VPN_TRAFFIC_USERNAME`, `VPN_TRAFFIC_PASSWORD` | jxdy.top VPN panel credentials |
 
@@ -184,21 +184,29 @@ minimal worked example to replace with a real implementation.
   See the TODO and research notes at the top of `backend/collectors/codex.py`
   if a public endpoint is ever documented.
 
-- **Antigravity collector has no real data source.**
-  `backend/collectors/antigravity.py` is implemented (not a stub) but
-  always returns `status: "error"`, because Google's Antigravity IDE (the
-  Gemini-based agentic coding IDE) has no documented public REST/HTTP API
-  and no documented local config/state file that reports a signed-in
-  user's remaining quota or credits. Usage is only ever visible inside the
-  Antigravity desktop app itself, or -- for API-key-based access instead
-  of the IDE's built-in Google sign-in -- via Google's own Gemini API / AI
-  Studio usage dashboards, which is a different surface than "my
-  Antigravity IDE quota" and not something a background poller can read.
-  **Manual workaround:** check remaining quota/credits in the Antigravity
-  IDE's own status bar/account panel. `ANTIGRAVITY_API_KEY` /
-  `ANTIGRAVITY_COOKIE` remain reserved in `.env.example` in case Google
-  documents a usage endpoint later; see the TODO at the top of
-  `backend/collectors/antigravity.py`.
+- **Antigravity collector drives the local `agy` CLI (no HTTP API).**
+  `backend/collectors/antigravity.py` is a real collector: Antigravity has
+  no documented public REST/HTTP API, and its local files under
+  `~/.gemini/antigravity-cli/` (including `settings.json`) do not store the
+  live quota. The collector therefore launches the installed Antigravity
+  CLI (`agy`) in a hidden Windows pseudo-terminal (ConPTY via the
+  `pywinpty` package), sends the `/usage` slash command as if typed by a
+  human, waits for the rendered "Models & Quota" panel, and parses its
+  "Weekly Limit Remaining" percentage (e.g. `99.19%`; unit `%`). A poll
+  takes ~3s and is capped at 10s; the PTY/`agy` process is always
+  terminated afterwards so nothing is left running. The card shows the
+  remaining weekly limit percentage and turns amber below 20%.
+  `raw` also carries the signed-in account, plan (when rendered), refresh
+  countdown, model groups and CLI version.
+  **Limitations / risks:** this requires the `agy` CLI to be installed
+  (on `PATH` or at `%LOCALAPPDATA%\agy\bin\agy.exe`) and signed in once,
+  and it depends on the CLI's TUI text staying parseable -- a future
+  Antigravity update could change the `/usage` panel wording and break
+  parsing, in which case the collector returns `status: "error"` with a
+  snippet of the captured output for diagnosis. No env vars are needed;
+  `ANTIGRAVITY_API_KEY` / `ANTIGRAVITY_COOKIE` remain reserved/unused in
+  `.env.example`. `pywinpty`/ConPTY is Windows-only, so on other platforms
+  this collector returns a clear error.
 
 - **GitHub Copilot collector requires the `gh` CLI to be logged in.**
   `backend/collectors/github_copilot.py` reads your own Copilot
