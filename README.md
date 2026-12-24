@@ -28,7 +28,7 @@ backend/
     codex.py             stub
     deepseek.py          stub
     tuziapi.py           stub
-    antigravity.py       stub
+    antigravity.py       real (always errors - see "Known limitations")
     github_copilot.py    stub
     vpn_traffic.py       stub
 frontend/
@@ -112,7 +112,7 @@ See `.env.example` for the full, authoritative list. Summary:
 | `DEEPSEEK_API_KEY` | DeepSeek collector credentials |
 | `TUZIAPI_API_KEY` | TuziAPI collector credentials |
 | `ANTIGRAVITY_API_KEY`, `ANTIGRAVITY_COOKIE` | Antigravity collector credentials |
-| `GITHUB_COPILOT_TOKEN` | GitHub token with Copilot billing/usage access |
+| `GITHUB_COPILOT_TOKEN` | GitHub PAT, scope `read:org`/`manage_billing:copilot` -- reserved, currently unused (see "Known limitations") |
 | `VPN_TRAFFIC_BASE_URL`, `VPN_TRAFFIC_COOKIE`, `VPN_TRAFFIC_USERNAME`, `VPN_TRAFFIC_PASSWORD` | jxdy.top VPN panel credentials |
 
 `.env` is gitignored -- never commit real credentials. Only `.env.example`
@@ -163,3 +163,59 @@ Rules:
 
 See `backend/collectors/codex.py` (and the other 5 stub modules) for the
 minimal worked example to replace with a real implementation.
+
+## Known limitations
+
+- **Codex collector has no real data source.** `backend/collectors/codex.py`
+  is implemented (not a stub) but always returns `status: "error"`, because
+  there is no reliable, documented public API for a personal/ChatGPT-plan
+  Codex CLI user's remaining usage/quota. OpenAI's only public usage API
+  (the Admin API `/v1/organization/usage/*` endpoints) covers org-level
+  pay-as-you-go API billing, requires a separate Admin API key, and doesn't
+  apply to ChatGPT-plan-based Codex usage (the common case -- Codex
+  authenticates via a ChatGPT account login, not an `OPENAI_API_KEY`). The
+  percentages shown in the Codex CLI/IDE come from an internal, undocumented
+  ChatGPT backend call tied to the live session; this project intentionally
+  does not reverse-engineer and depend on that. A local scan of this
+  machine's `~/.codex` state also found no cached quota value, only
+  bookkeeping of *when* the UI last tried to fetch one.
+  **Manual workaround:** check usage in the ChatGPT/Codex app under
+  Settings > Usage, or watch the usage indicator in the Codex CLI/IDE UI.
+  See the TODO and research notes at the top of `backend/collectors/codex.py`
+  if a public endpoint is ever documented.
+
+- **Antigravity collector has no real data source.**
+  `backend/collectors/antigravity.py` is implemented (not a stub) but
+  always returns `status: "error"`, because Google's Antigravity IDE (the
+  Gemini-based agentic coding IDE) has no documented public REST/HTTP API
+  and no documented local config/state file that reports a signed-in
+  user's remaining quota or credits. Usage is only ever visible inside the
+  Antigravity desktop app itself, or -- for API-key-based access instead
+  of the IDE's built-in Google sign-in -- via Google's own Gemini API / AI
+  Studio usage dashboards, which is a different surface than "my
+  Antigravity IDE quota" and not something a background poller can read.
+  **Manual workaround:** check remaining quota/credits in the Antigravity
+  IDE's own status bar/account panel. `ANTIGRAVITY_API_KEY` /
+  `ANTIGRAVITY_COOKIE` remain reserved in `.env.example` in case Google
+  documents a usage endpoint later; see the TODO at the top of
+  `backend/collectors/antigravity.py`.
+
+- **GitHub Copilot collector has no real data source.**
+  `backend/collectors/github_copilot.py` is implemented (not a stub) but
+  always returns `status: "error"`, because GitHub has no documented REST
+  API for an individual/personal account to read its own Copilot
+  premium-request quota or usage. GitHub's only Copilot usage/billing REST
+  endpoints (`GET /orgs/{org}/copilot/metrics/...` and
+  `GET /enterprises/{enterprise}/copilot/metrics/...`) are org- and
+  enterprise-scoped: they report usage aggregated across all seats and
+  require an org owner / billing manager / enterprise admin token with the
+  `read:org` or `manage_billing:copilot` scope -- there is no `/user/...`
+  equivalent, and these endpoints cannot answer "what's left on my own
+  Individual/Pro subscription". That number is only shown in the GitHub
+  web UI and in IDE Copilot usage indicators.
+  **Manual workaround:** check remaining premium requests at
+  [github.com/settings/billing](https://github.com/settings/billing), or
+  in your editor's Copilot status/usage indicator. `GITHUB_COPILOT_TOKEN`
+  remains reserved in `.env.example` in case GitHub ships a per-user quota
+  endpoint later; see the TODO and research notes at the top of
+  `backend/collectors/github_copilot.py`.
