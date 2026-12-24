@@ -1,0 +1,41 @@
+"""
+App-wide configuration, read from environment variables (loaded from a
+.env file in the project root via python-dotenv, see main.py).
+
+Per-collector credentials (API keys/cookies) are read directly by each
+collector module from `os.environ` -- see `.env.example` for the full
+list of variables reserved for each source.
+"""
+
+from __future__ import annotations
+
+import os
+
+from dotenv import load_dotenv
+
+# Load the .env file (if present) before anything reads os.environ.
+load_dotenv()
+
+
+def _get_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+# How often the scheduler polls all collectors, in minutes. 5-10 is the
+# recommended range; defaults to 5.
+POLL_INTERVAL_MINUTES: int = _get_int("POLL_INTERVAL_MINUTES", 5)
+
+# Where the on-disk snapshot cache JSON file lives. Relative paths are
+# resolved relative to the project root (the working directory uvicorn
+# is started from).
+CACHE_FILE_PATH: str = os.environ.get("CACHE_FILE_PATH", "data/snapshot_cache.json")
+
+# Host/port for uvicorn when run via the start scripts.
+HOST: str = os.environ.get("HOST", "127.0.0.1")
+PORT: int = _get_int("PORT", 8000)

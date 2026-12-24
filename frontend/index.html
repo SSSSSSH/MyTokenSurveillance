@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MyTokenSurveillance</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="page-header">
+    <h1>MyTokenSurveillance</h1>
+    <div class="header-meta">
+      <span id="global-updated">Last refreshed: --</span>
+      <span id="poll-indicator" class="poll-indicator" title="Polling /api/status"></span>
+    </div>
+  </header>
+
+  <main class="card-grid" id="card-grid">
+    <!-- Cards are rendered by app.js, one per source, in SOURCE_ORDER. -->
+  </main>
+
+  <footer class="page-footer">
+    <p>Polls <code>/api/status</code> every <span id="refresh-interval-label">10s</span>.</p>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,153 @@
+:root {
+  --bg: #0f1420;
+  --card-bg: #1a2133;
+  --card-border: #2a3448;
+  --text-primary: #e8ecf4;
+  --text-secondary: #8d97ad;
+  --ok-accent: #2fbf71;
+  --error-bg: #3a1c22;
+  --error-border: #c0394b;
+  --error-accent: #ff6b6f;
+  --warn-bg: #3a3119;
+  --warn-border: #c08a39;
+  --warn-accent: #ffbe4f;
+  --radius: 12px;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+.page-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  padding: 24px 32px 8px;
+}
+
+.page-header h1 {
+  font-size: 1.5rem;
+  margin: 0;
+}
+
+.header-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+}
+
+.poll-indicator {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--ok-accent);
+  display: inline-block;
+  animation: pulse 2s infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 18px;
+  padding: 16px 32px 32px;
+}
+
+.card {
+  background: var(--card-bg);
+  border: 1px solid var(--card-border);
+  border-radius: var(--radius);
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  transition: background 0.25s ease, border-color 0.25s ease;
+}
+
+.card.status-error {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+}
+
+.card.status-low {
+  background: var(--warn-bg);
+  border-color: var(--warn-border);
+}
+
+.card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.card-source {
+  font-weight: 600;
+  font-size: 1.05rem;
+  text-transform: capitalize;
+}
+
+.status-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--ok-accent);
+  flex-shrink: 0;
+}
+
+.card.status-error .status-dot {
+  background: var(--error-accent);
+}
+
+.card.status-low .status-dot {
+  background: var(--warn-accent);
+}
+
+.card-value {
+  font-size: 2rem;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+.card-value .unit {
+  font-size: 1rem;
+  font-weight: 500;
+  color: var(--text-secondary);
+  margin-left: 6px;
+}
+
+.card-updated {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+.card-error-message {
+  font-size: 0.8rem;
+  color: var(--error-accent);
+}
+
+.card.status-pending {
+  opacity: 0.55;
+}
+
+.page-footer {
+  padding: 8px 32px 24px;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+}
+
+.page-footer code {
+  color: var(--text-primary);
+}
