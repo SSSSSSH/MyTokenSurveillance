@@ -71,8 +71,8 @@
       }
       applySettings(result.settings);
       const summary = result.settings.autoRefresh
-        ? `已保存：自动刷新已开启，每 ${result.settings.autoRefreshIntervalSec} 秒刷新一次。`
-        : "已保存：自动刷新已关闭（仪表盘使用默认 30 秒轮询）。";
+        ? `已保存：自动刷新已开启，每 ${result.settings.autoRefreshIntervalSec} 秒刷新当前显示的数据源。`
+        : "已保存：自动刷新已关闭（仅在点击“手动刷新”时更新当前显示的数据源）。";
       setStatus(summary, "ok");
       setTimeout(() => {
         if (bridge && typeof bridge.closeSettings === "function") bridge.closeSettings();

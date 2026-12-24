@@ -29,19 +29,32 @@ MyTokenSurveillance-<version>-setup.exe / -portable.exe   ← 单文件分发
      会自动换端口重试（最多 3 次）；
   2. 轮询 `http://127.0.0.1:<port>/api/status` 直到返回 200（期间显示中文启动
      画面），然后打开 `BrowserWindow` 加载 `http://127.0.0.1:<port>/`，即现有的
-     `frontend/index.html`（新仪表盘、开关、手动刷新全部原样工作）；
+     `frontend/index.html`（新仪表盘、开关、手动刷新、自动刷新全部原样工作）；
   3. 退出时按“关闭 stdin 让后端优雅退出 → `child.kill()` → `taskkill /T /F`
      杀进程树”的顺序结束后端，确保 `mts-backend.exe` 及其 CLI 子进程不残留。
 - 设置面板（`settings.html` / `settings.js`，中文）：
   - 入口：菜单 **应用 → 设置…**（`Ctrl+,`）、托盘菜单 **设置…**、仪表盘右上角
-    **⚙ 设置** 按钮（只在桌面客户端中出现，普通浏览器访问时不显示）；
+    **⚙ 设置** 按钮；
   - **自动刷新** 开关 + **刷新间隔（秒）** 数字输入（1–86400，默认 60 秒）；
-    默认关闭；
+    默认关闭。关闭时前端**不做任何定时刷新**（仅“手动刷新”才更新）；开启后
+    前端每 N 秒调用 `POST /api/refresh`，且只刷新当前勾选显示的数据源；
   - 持久化到 `%APPDATA%\MyTokenSurveillance\settings.json`（即
-    `app.getPath("userData")`，开发模式和打包后共用同一目录）；
-  - 主进程通过 IPC（preload 暴露的 `window.mtsDesktop`）把设置推给仪表盘：
-    `frontend/app.js` 只增加了很小的桥接逻辑——开启时把前端轮询间隔覆盖为用户
-    设定的秒数，关闭时回退到原有的 30 秒轮询；页脚“前端每 N 秒”也随之更新。
+    `app.getPath("userData")`，开发模式和打包后共用同一目录）；文件里同时保存
+    6 个数据源的显隐状态（`sourceVisibility`），重启应用后自动恢复显隐复选框和
+    刷新设置；
+  - 主进程通过 IPC（preload 暴露的 `window.mtsDesktop`）读写 `settings.json`：
+    `settings:get` / `settings:save` 同时处理 `autoRefresh`、
+    `autoRefreshIntervalSec` 与 `sourceVisibility`；保存后广播 `settings:changed`
+    给仪表盘，仪表盘据此重设自动刷新定时器并同步显隐状态；
+  - 普通浏览器（无 Electron）访问时，“⚙ 设置”打开页面内弹层，刷新设置与显隐
+    状态都保存在 `localStorage`（`mts.refreshSettings.v1` /
+    `mts.sourceVisibility.v1`）。
+- 后端刷新架构（开发模式与打包版一致）：已完全移除 APScheduler 和
+  `POLL_INTERVAL_MINUTES` 定时轮询；启动时只从磁盘缓存加载上次快照。
+  前端按需调用 `POST /api/refresh`（可选请求体 `{"sources": [...]}`，只采集
+  列出的数据源，缺省则采集全部 6 个），后端返回更新后的完整状态 JSON，并在
+  `backend.log` 中记录 `Refreshing sources: [...]`。因此首次升级后若未开启
+  自动刷新也未点“手动刷新”，界面会先显示上次缓存的数据。
 - 系统托盘（`tray.ico`）：关闭窗口时隐藏到托盘而不是退出；托盘菜单为
   **打开**（恢复窗口）、**设置…**、**退出**（真正退出并关闭后端）。气泡提示
   首次最小化时说明可从托盘恢复。
@@ -110,8 +123,9 @@ npm run pack            # 仅生成 win-unpacked 目录，不生成安装包
 
 ## `.env` 与采集器凭据
 
-后端读取的凭据/配置（`DEEPSEEK_API_KEY`、`TUZIAPI_*`、`VPN_TRAFFIC_*`、
-`POLL_INTERVAL_MINUTES` 等）由主进程解析 `.env` 后注入后端子进程环境。查找顺序：
+后端读取的凭据/配置（`DEEPSEEK_API_KEY`、`TUZIAPI_*`、`VPN_TRAFFIC_*` 等）
+由主进程解析 `.env` 后注入后端子进程环境（刷新频率不再由 `.env` 控制，而是在
+客户端设置里配置）。查找顺序：
 
 1. 环境变量 `MTS_ENV_FILE` 指定的路径；
 2. 开发模式：仓库根目录 `.env`；
@@ -135,7 +149,7 @@ npm run pack            # 仅生成 win-unpacked 目录，不生成安装包
 
 | 路径 | 内容 |
 | --- | --- |
-| `%APPDATA%\MyTokenSurveillance\settings.json` | 设置（`{"autoRefresh": false, "autoRefreshIntervalSec": 60}`） |
+| `%APPDATA%\MyTokenSurveillance\settings.json` | 刷新设置 + 数据源显隐（`{"autoRefresh": false, "autoRefreshIntervalSec": 60, "sourceVisibility": {"codex": true, "deepseek": true, "tuziapi": true, "antigravity": true, "github_copilot": true, "vpn_traffic": true}}`） |
 | `%APPDATA%\MyTokenSurveillance\data\snapshot_cache.json` | 后端快照缓存（重启后保留上次数据） |
 | `%APPDATA%\MyTokenSurveillance\logs\backend.log` | 主进程 + 后端日志 |
 

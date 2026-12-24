@@ -9,19 +9,20 @@ A one-page dashboard showing balances/quotas from 6 sources:
 - GitHub Copilot
 - VPN traffic ([jxdy.top](https://jxdy.top/))
 
-Each source is polled on a schedule by a FastAPI backend and shown as a
-card on a static HTML/JS frontend. **All 6 collectors currently return
-hardcoded stub values** -- this is a scaffold; the real integrations
-come next (see "Collector interface contract" below).
+Each source is collected on demand by a FastAPI backend and shown as a
+card on a static HTML/JS frontend. **Refresh is client-driven:** the backend
+has no background timer/scheduler; the frontend (Electron desktop client or
+standalone browser dashboard) triggers selective collection via
+`POST /api/refresh` for only the sources currently shown in the UI.
 
 ## Architecture
 
 ```
 backend/
-  main.py            FastAPI app: GET /api/status, serves the frontend, startup hook
-  scheduler.py        APScheduler job that polls all collectors on an interval
+  main.py            FastAPI app: GET /api/status, POST /api/refresh, serves the frontend, startup hook
+  scheduler.py        on-demand selective refresh helper (no APScheduler / no background timer)
   cache.py            In-memory snapshot cache, mirrored to data/snapshot_cache.json
-  config.py           Reads .env (POLL_INTERVAL_MINUTES, CACHE_FILE_PATH, HOST, PORT)
+  config.py           Reads .env (CACHE_FILE_PATH, HOST, PORT)
   collectors/
     base.py            CollectorResult dataclass + ok_result()/error_result() helpers
     __init__.py         COLLECTORS registry + run_collector_safely() safety wrapper
@@ -36,8 +37,9 @@ frontend/
                       per-source show/hide toggles), responsive gauge-card grid
   style.css           dark theme, hand-rolled SVG half-donut gauges, error/low
                       highlight states, responsive layout
-  app.js              30s frontend poll of /api/status, SVG gauge rendering,
-                      reset-time parsing, localStorage visibility toggles
+  app.js              client-driven refresh (auto/manual POST /api/refresh for
+                      visible sources only), SVG gauge rendering, reset-time
+                      parsing, visibility toggles, localStorage + Electron bridge
 data/                  created at runtime; holds snapshot_cache.json (gitignored)
 .env.example           env vars every collector will need
 .env                    your local copy (gitignored, created automatically by start scripts)
@@ -51,23 +53,30 @@ BUILD.md               桌面客户端 .exe 的构建与打包说明
 ## How it fits together
 
 1. On startup, `main.py` loads any cached snapshots from `data/snapshot_cache.json`
-   (so a restart still shows last-known values instead of a blank dashboard),
-   then starts the APScheduler job and fires one immediate poll.
-2. Every `POLL_INTERVAL_MINUTES` (default 5), the scheduler calls every
-   registered collector **concurrently**. Each call is wrapped by
-   `run_collector_safely()`, so one collector raising an exception (or
-   returning something malformed) only turns *its own* card into an
-   `error` status -- it never takes down the other 5 or crashes the
-   server.
+   (so a restart still shows last-known values instead of a blank dashboard).
+   **There is no background scheduler and no automatic poll on startup** --
+   data stays cached (possibly stale) until the client triggers a refresh.
+2. The client triggers collection on demand with `POST /api/refresh`. The
+   optional JSON body is `{"sources": ["deepseek", "tuziapi", "vpn_traffic"]}`;
+   the backend runs `collect()` **only** for those requested sources
+   (concurrently via `run_collector_safely()`). With no body / no `sources`
+   list it refreshes all 6 registered sources; an empty list refreshes none.
+   Unknown source names are ignored. Because the frontend sends only the
+   currently-visible (checked) sources, hidden sources are never polled.
+   Each call is wrapped by `run_collector_safely()`, so one collector raising
+   an exception (or returning something malformed) only turns *its own* card
+   into an `error` status -- it never takes down the other sources or crashes
+   the server. The handler logs `Refreshing sources: [...]` so the requested
+   subset is visible in the backend log.
 3. Every result (`CollectorResult`) is written into the in-memory
    `SnapshotCache`, which also mirrors the whole cache to
    `data/snapshot_cache.json` on every update (atomic write via a temp
    file + rename).
 4. `GET /api/status` just returns the current in-memory cache as JSON --
    it never calls a provider API directly, so it is always instant.
-5. The frontend (`frontend/app.js`) polls `/api/status` every 30 seconds
-   and re-renders the 6 gauge cards in place (see "Dashboard UI & refresh
-   behavior" below). A card is highlighted red if its `status` is
+5. The frontend (`frontend/app.js`) reads `/api/status` once on load, then
+   re-renders the 6 gauge cards in place whenever a refresh completes (see
+   "Dashboard UI & refresh behavior" below). A card is highlighted red if its `status` is
    `"error"`, or amber if `status` is `"ok"` but its `value` is below
    that source's threshold in the `LOW_BALANCE_THRESHOLDS` object at the
    top of `app.js` (edit that object to tune thresholds per source).
@@ -106,34 +115,44 @@ BUILD.md               桌面客户端 .exe 的构建与打包说明
   immediately. State is saved under `localStorage` key
   `mts.sourceVisibility.v1` and restored on reload; unchecking all shows
   an empty-state hint.
-- **Manual refresh:** the top-right "手动刷新" button immediately re-fetches
-  `/api/status` and updates every card (including gauge animations, reset
-  lines, and the "上次刷新" clock) without waiting for the 30-second poll.
-  Fetch failures keep the last good render and show an error banner that
-  clears on the next successful fetch; the next auto-poll retries.
-- **Auto-refresh safety (30s frontend vs. backend `POLL_INTERVAL_MINUTES`):**
-  the frontend auto-poll is set to **30 seconds** (`POLL_INTERVAL_MS` in
-  `app.js`), but it only re-reads the backend's in-memory cache via
-  `GET /api/status`, which is instant and makes **zero provider calls**, so
-  it cannot trigger rate limits or CAPTCHAs. The actual collectors are
-  still driven by `POLL_INTERVAL_MINUTES` (default **5 minutes** in `.env`),
-  and that is deliberately left at 5 minutes: TuziAPI login involves a
-  slide CAPTCHA whose failed attempts are rate-limited (HTTP 429), Codex
-  and Antigravity spawn real CLI processes under PTY taking ~3-4s each per
-  poll, and GitHub Copilot calls an undocumented internal endpoint --
-  polling those every 30s would be risky and wasteful. Do **not** lower
-  `POLL_INTERVAL_MINUTES` to 30 seconds (it is expressed in whole minutes
-  anyway); keep the backend at 5 minutes and the frontend at 30 seconds.
-  This note is also shown in the page footer.
-- **Desktop app auto-refresh override:** in the Windows desktop client
+- **Manual refresh:** the top-right "手动刷新" button immediately sends
+  `POST /api/refresh` with `{"sources": [...]}` containing only the
+  currently-visible (checked) sources, then updates every card (including
+  gauge animations, reset lines, and the "上次刷新" clock) from the full
+  status JSON returned. Hidden sources are not sent, so they are not
+  collected or updated. Fetch failures keep the last good render and show an
+  error banner that clears on the next successful refresh.
+- **Client-driven auto-refresh & selective fetching:** the backend has no
+  polling schedule (`APScheduler` and `POLL_INTERVAL_MINUTES` were removed;
+  the backend only loads the cached snapshot on startup). All refresh
+  control lives in the frontend:
+  - **Auto-refresh OFF (default):** no polling at all. The dashboard only
+    updates when the user clicks "手动刷新".
+  - **Auto-refresh ON with interval N seconds:** every N seconds the
+    frontend calls `POST /api/refresh` with a `sources` list containing only
+    the currently-visible sources (the checked boxes above the cards). The
+    backend collects just those sources; hidden sources stay stale and are
+    never polled/updated until the user shows them and a refresh runs.
+  - The settings (auto-refresh toggle + interval) are read from Electron IPC
+    / `settings.json` in the desktop client, or from `localStorage` key
+    `mts.refreshSettings.v1` in standalone browser mode (the ⚙ 设置 button
+    opens an in-page dialog there). The footer shows whether auto-refresh is
+    ON/OFF and the active interval.
+  - Caveat: because the backend no longer polls on its own, the first launch
+    after this change shows the last cached snapshot until the user enables
+    auto-refresh or clicks "手动刷新".
+- **Desktop app settings persistence:** in the Windows desktop client
   (`electron/`, see [BUILD.md](BUILD.md)), the settings panel (应用 → 设置…,
-  the tray's 设置…, or the ⚙ 设置 button in the header) has an **自动刷新**
-  toggle with an interval in seconds (default OFF, 60s stored). OFF keeps the
-  default 30-second frontend polling above; ON overrides the frontend polling
-  interval via IPC from the Electron main process to `app.js`, and the footer
-  label updates accordingly. The setting is persisted in
-  `%APPDATA%\MyTokenSurveillance\settings.json` and has no effect when the
-  dashboard is opened in a normal browser.
+  the tray's 设置…, or the ⚙ 设置 button in the header) manages the
+  **自动刷新** toggle and interval (default OFF, 60s stored), while the 6
+  **source visibility** checkboxes are also persisted to
+  `%APPDATA%\MyTokenSurveillance\settings.json` (under `sourceVisibility`)
+  via the same `settings:get` / `settings:save` IPC handlers. Both the
+  refresh settings and the show/hide state are restored on app launch. On
+  first upgrade from an older `settings.json` without `sourceVisibility`,
+  the dashboard falls back to the existing `localStorage` visibility and
+  migrates it into `settings.json`. In a normal browser (no Electron), both
+  refresh settings and visibility live in `localStorage`.
 
 ## Setup & run (Windows)
 
@@ -165,8 +184,9 @@ Then open **http://127.0.0.1:8000/** in a browser.
 `electron/` 目录可以把后端 + 仪表盘打包成一个 Windows 桌面程序：应用自己
 在随机空闲端口上启动内置的 FastAPI 后端，然后用应用窗口加载现有仪表盘，
 关闭窗口时最小化到系统托盘，托盘/应用菜单提供“设置…”（自动刷新开关与
-间隔，默认关闭、沿用 30 秒前端轮询；开启后按设置的秒数覆盖轮询间隔并保存
-在 `%APPDATA%\MyTokenSurveillance\settings.json`）和“退出”（干净关闭后端）。
+间隔，默认关闭、关闭时完全不轮询；开启后每 N 秒只刷新当前显示的数据源）和
+“退出”（干净关闭后端）。刷新设置与 6 个数据源的显隐状态都保存在
+`%APPDATA%\MyTokenSurveillance\settings.json`，重启后自动恢复。
 
 ```powershell
 # 构建机一次性准备（详见 BUILD.md）
@@ -197,7 +217,6 @@ See `.env.example` for the full, authoritative list. Summary:
 
 | Variable | Purpose |
 | --- | --- |
-| `POLL_INTERVAL_MINUTES` | How often all collectors are polled (default 5) |
 | `CACHE_FILE_PATH` | Path to the on-disk snapshot cache mirror |
 | `HOST`, `PORT` | Where uvicorn binds (used by start.ps1 / start.bat) |
 | `CODEX_API_KEY`, `CODEX_SESSION_COOKIE` | Unused/reserved for back-compat; the Codex collector drives the local `codex` CLI and needs no env vars |
@@ -206,6 +225,11 @@ See `.env.example` for the full, authoritative list. Summary:
 | `ANTIGRAVITY_API_KEY`, `ANTIGRAVITY_COOKIE` | Unused/reserved for back-compat; the Antigravity collector drives the local `agy` CLI and needs no env vars |
 | `GITHUB_COPILOT_TOKEN` | No longer used -- Copilot auth comes from the `gh` CLI login (see "Known limitations") |
 | `VPN_TRAFFIC_BASE_URL`, `VPN_TRAFFIC_COOKIE`, `VPN_TRAFFIC_USERNAME`, `VPN_TRAFFIC_PASSWORD` | jxdy.top VPN panel credentials |
+
+`POLL_INTERVAL_MINUTES` was removed: the backend no longer polls collectors on
+a schedule. Refresh is now user-configured in the client (Electron settings
+panel or browser `localStorage` / settings dialog), which triggers selective
+collection via `POST /api/refresh`.
 
 `.env` is gitignored -- never commit real credentials. Only `.env.example`
 (with blank values) is tracked in git.
@@ -239,7 +263,7 @@ fields:
 
 Rules:
 - `collect()` is `async` and **must never raise** -- catch your own
-  exceptions and return `error_result(...)`. (The scheduler also wraps
+  exceptions and return `error_result(...)`. (The refresh helper also wraps
   every call defensively, so a crash still can't bring down the other 5
   sources, but a collector-level catch gives a much more useful error
   message than a generic "collector raised" one.)
@@ -251,7 +275,7 @@ Rules:
 - Register the new/real collector in `backend/collectors/__init__.py`'s
   `COLLECTORS` dict (stub collectors are already registered there).
 - Keep HTTP calls fast with an explicit timeout (e.g. `httpx.AsyncClient(timeout=10)`)
-  since `collect()` runs on every poll cycle.
+  since `collect()` runs whenever the client triggers a refresh for this source.
 
 See `backend/collectors/codex.py` (and the other 5 stub modules) for the
 minimal worked example to replace with a real implementation.
@@ -279,7 +303,7 @@ minimal worked example to replace with a real implementation.
   `95% left` on the monthly limit, 2026-12-24). A fresh CLI process often
   answers the first `/status` with "refresh requested; run /status again
   shortly.", so the collector closes the panel and re-runs `/status` once
-  the background refresh finishes. A poll takes ~4s on this machine and is
+  the background refresh finishes. A collection takes ~4s on this machine and is
   capped at 15s; the PTY/`codex` process is always terminated afterwards
   (with a `taskkill /T /F` fallback) so nothing is left running. `raw`
   carries the parsed limit lines, reset text, and a snippet of the rendered
@@ -287,7 +311,7 @@ minimal worked example to replace with a real implementation.
   **Limitations / risks:** requires the `codex` CLI installed and logged in
   on the same machine/account as the backend process (it reads the user's
   real `~/.codex` state and may refresh/write the CLI's OAuth session); it
-  spawns a full interactive Codex process every poll (~4s) and depends on
+  spawns a full interactive Codex process on every refresh (~4s) and depends on
   the CLI's TUI text staying parseable -- a future CLI update that changes
   the `/status` wording/layout will break parsing, in which case the
   collector returns `status: "error"` with a captured-output snippet for
@@ -306,7 +330,7 @@ minimal worked example to replace with a real implementation.
   CLI (`agy`) in a hidden Windows pseudo-terminal (ConPTY via the
   `pywinpty` package), sends the `/usage` slash command as if typed by a
   human, waits for the rendered "Models & Quota" panel, and parses its
-  "Weekly Limit Remaining" percentage (e.g. `99.19%`; unit `%`). A poll
+  "Weekly Limit Remaining" percentage (e.g. `99.19%`; unit `%`). A collection
   takes ~3s and is capped at 10s; the PTY/`agy` process is always
   terminated afterwards so nothing is left running. The card shows the
   remaining weekly limit percentage and turns amber below 20%.
@@ -343,7 +367,7 @@ minimal worked example to replace with a real implementation.
   the interactive browser/device flow with your own GitHub account. (If
   `gh` is ever missing: `winget install --id GitHub.cli`, then
   `gh auth login`.) After that the card shows remaining premium requests
-  (unit `requests`) and updates automatically on every poll. The parser
+  (unit `requests`) and updates automatically on every refresh. The parser
   accepts the expected `quota_snapshots.premium_interactions` shape
   (`remaining`, `quota_remaining`, or `entitlement` *
   `percent_remaining`) and was tested against fixtures; the live response

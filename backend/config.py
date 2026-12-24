@@ -5,6 +5,11 @@ App-wide configuration, read from environment variables (loaded from a
 Per-collector credentials (API keys/cookies) are read directly by each
 collector module from `os.environ` -- see `.env.example` for the full
 list of variables reserved for each source.
+
+Note: there is no backend polling interval setting anymore. The backend
+does not poll on its own schedule; refresh timing and which sources to
+refresh are controlled by the client (Electron settings / browser
+localStorage -> POST /api/refresh).
 """
 
 from __future__ import annotations
@@ -26,10 +31,6 @@ def _get_int(name: str, default: int) -> int:
     except ValueError:
         return default
 
-
-# How often the scheduler polls all collectors, in minutes. 5-10 is the
-# recommended range; defaults to 5.
-POLL_INTERVAL_MINUTES: int = _get_int("POLL_INTERVAL_MINUTES", 5)
 
 # Where the on-disk snapshot cache JSON file lives. Relative paths are
 # resolved relative to the project root (the working directory uvicorn

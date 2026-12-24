@@ -89,8 +89,9 @@ def main() -> None:
         port = 8000
 
     # uvicorn.run() serves the already-created FastAPI app. Access logs are
-    # disabled because the frontend polls /api/status frequently; startup and
-    # collector logs still go to stderr (captured by Electron's log file).
+    # disabled to keep backend.log small; explicit refresh logs ("Refreshing
+    # sources: [...]") and collector logs still go to stderr (captured by
+    # Electron's log file).
     uvicorn.run(app, host=host, port=port, log_level="info", access_log=False)
 
 

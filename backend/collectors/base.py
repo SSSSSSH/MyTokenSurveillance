@@ -11,7 +11,7 @@ CONTRACT
 --------
 - `collect()` must be an `async def` and must NEVER raise. Wrap your real
   HTTP/API calls in a try/except and return `error_result(...)` on failure.
-  The scheduler also wraps every call defensively, but collectors should
+  The refresh helper also wraps every call defensively, but collectors should
   not rely on that -- a collector that raises just means a worse `error`
   message for the dashboard instead of the real one.
 - `collect()` must return a `CollectorResult` (see below) populated with:
@@ -42,9 +42,9 @@ HOW TO IMPLEMENT A REAL COLLECTOR
 5. On any failure (network error, bad credentials, unexpected response
    shape), catch the exception and return
    `error_result(source, unit, error=str(exc), raw=...)`.
-6. Keep the function fast -- it runs on every poll cycle (every
-   POLL_INTERVAL_MINUTES, default 5-10 minutes). Set reasonable HTTP
-   timeouts (e.g. 10s).
+6. Keep the function fast -- it runs whenever the client triggers a refresh
+   for this source (POST /api/refresh; auto-refresh interval is user-configured
+   in the client). Set reasonable HTTP timeouts (e.g. 10s).
 
 Use `ok_result` / `error_result` below rather than constructing
 `CollectorResult` directly -- they fill in `updated_at` and the

@@ -5,8 +5,9 @@
  * 设置窗口（settings.html），保持 contextIsolation 开启、不暴露 Node.js。
  *
  * 仪表盘通过 window.mtsDesktop 得知自己运行在桌面客户端中，从而：
- *   - 右上角显示“设置”按钮；
- *   - 读取/订阅自动刷新设置，并覆盖前端轮询间隔（关闭时回退到默认 30 秒）。
+ *   - 右上角“设置”按钮打开独立设置窗口；
+ *   - 读取/订阅自动刷新开关、间隔与 6 个数据源的显隐状态（持久化在
+ *     settings.json），显隐变化也会通过 saveSettings 写回主进程。
  */
 
 const { contextBridge, ipcRenderer } = require("electron");
@@ -14,10 +15,14 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("mtsDesktop", {
   isElectron: true,
 
-  /** 读取已保存的设置：{ autoRefresh: boolean, autoRefreshIntervalSec: number } */
+  /**
+   * 读取已保存的设置：
+   * { autoRefresh: boolean, autoRefreshIntervalSec: number,
+   *   sourceVisibility: { [source]: boolean } | null }
+   */
   getSettings: () => ipcRenderer.invoke("settings:get"),
 
-  /** 保存设置（局部更新），返回 { ok, settings?, error? } */
+  /** 保存设置（局部更新，支持 autoRefresh / autoRefreshIntervalSec / sourceVisibility），返回 { ok, settings?, error? } */
   saveSettings: (patch) => ipcRenderer.invoke("settings:save", patch),
 
   /**

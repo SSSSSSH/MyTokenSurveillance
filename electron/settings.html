@@ -207,7 +207,7 @@
       <div>
         <div class="label">自动刷新</div>
         <div class="hint">
-          开启后，仪表盘会按下方间隔自动重新读取本地后端缓存；关闭时使用仪表盘默认的 30 秒轮询。
+          开启后，仪表盘会按下方间隔自动刷新当前勾选显示的数据源（后端只采集这些数据源）；关闭时不会自动刷新，仅在点击“手动刷新”时更新。隐藏的数据源不会被采集。
         </div>
       </div>
       <label class="switch" title="启用或关闭自动刷新">
@@ -219,7 +219,7 @@
     <div class="interval-row">
       <label for="interval-sec">刷新间隔（秒）</label>
       <input id="interval-sec" type="number" min="1" max="86400" step="1" inputmode="numeric" value="60" />
-      <span class="range-hint">1–86400 秒，仅读取后端缓存</span>
+      <span class="range-hint">1–86400 秒，仅刷新当前显示的数据源</span>
     </div>
   </section>
 

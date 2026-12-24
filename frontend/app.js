@@ -1,7 +1,7 @@
 /**
  * MyTokenSurveillance 前端仪表盘。
  *
- * 轮询 GET /api/status（只读后端内存缓存，不会触发任何第三方采集），
+ * 页面加载时读取一次 GET /api/status（只读后端内存缓存，不会触发任何第三方采集），
  * 为每个数据源渲染一张半圆仪表盘卡片：
  *   - "status-ok"      采集正常且余额高于阈值：剩余部分绿色，已用部分灰色。
  *   - "status-low"     status === "ok" 但 value 低于 LOW_BALANCE_THRESHOLDS
@@ -10,10 +10,15 @@
  *   - "status-pending" 该数据源尚未出现在 /api/status 中（冷启动首次采集
  *                      完成前）：灰色占位。
  *
- * 自动刷新：前端每 30 秒重读 /api/status（瞬时命中后端缓存，安全，不会
- * 触发 TuziAPI 滑块验证码限流或拉起 Codex / Antigravity CLI 进程）。
- * 真正的采集频率由后端 POLL_INTERVAL_MINUTES（默认 5 分钟）控制，
- * 不要为了 30 秒刷新去调小后端采集间隔。
+ * 刷新架构（后端不再有定时调度器，采集完全由前端按需触发）：
+ *   - 自动刷新开启且间隔 > 0：每 N 秒 POST /api/refresh，请求体只带当前
+ *     勾选显示的数据源（{"sources": [...]}），后端只采集这些数据源并返回
+ *     最新完整状态；隐藏的数据源不会被轮询/更新。
+ *   - 自动刷新关闭（默认）：不做任何定时请求，只有点击“手动刷新”按钮才
+ *     POST /api/refresh（同样只带当前显示的数据源）。
+ *   - 刷新设置（开关 + 间隔）与数据源显隐状态：在 Electron 桌面客户端中由
+ *     主进程持久化到 settings.json 并通过 IPC 同步；普通浏览器中回退到
+ *     localStorage。
  *
  * 无构建步骤、无第三方前端库：纯 vanilla JS/CSS + 手写 SVG 半圆仪表。
  */
@@ -54,12 +59,18 @@
     tuziapi: 100, // CNY
   };
 
-  // 前端读取 /api/status 的间隔：30 秒，只读后端缓存，安全。
-  const POLL_INTERVAL_MS = 30_000;
-  // 后端采集间隔（信息展示用，实际由 .env 的 POLL_INTERVAL_MINUTES 控制，默认 5 分钟）。
-  const BACKEND_POLL_MINUTES = 5;
-  // localStorage 中保存右上角显隐开关状态的 key。
+  // 默认刷新设置：自动刷新默认关闭（关闭时完全不定时请求，仅手动刷新）。
+  const DEFAULT_REFRESH_SETTINGS = Object.freeze({
+    autoRefresh: false,
+    autoRefreshIntervalSec: 60,
+  });
+  const MIN_INTERVAL_SEC = 1;
+  const MAX_INTERVAL_SEC = 86400;
+  // localStorage 中保存右上角显隐开关状态的 key（浏览器独立模式使用；
+  // Electron 中作为 settings.json 尚未保存显隐状态时的迁移兜底）。
   const STORAGE_KEY = "mts.sourceVisibility.v1";
+  // localStorage 中保存自动刷新开关 + 间隔的 key（仅浏览器独立模式使用）。
+  const REFRESH_SETTINGS_STORAGE_KEY = "mts.refreshSettings.v1";
 
   // 半圆仪表几何：viewBox 240x136，圆心 (120,122)，半径 96，左端点到右端点。
   // pathLength="100" 把整条弧线归一化为 100，剩余百分比直接映射为 dasharray/dashoffset。
@@ -81,16 +92,15 @@
   const state = {
     visibility: {}, // key -> boolean（是否显示该卡片）
     cards: new Map(), // key -> card handle
-    inFlight: null, // 正在进行的 /api/status 请求 Promise
-    lastFetchAt: 0, // 上次成功读取 /api/status 的时间戳（ms）
+    inFlight: null, // 正在进行的刷新/加载请求 Promise
+    lastFetchAt: 0, // 上次成功获取状态的时间戳（ms）
+    refreshSettings: { ...DEFAULT_REFRESH_SETTINGS }, // { autoRefresh, autoRefreshIntervalSec }
+    refreshSettingsKey: "", // 最近一次应用设置的 "开关|间隔" 组合，用于避免仅显隐变化时重置定时器
+    isDesktop: false, // 是否运行在 Electron 桌面客户端中
   };
 
-  // --- 自动刷新间隔（默认 30 秒；桌面客户端可由设置面板覆盖） ------------
-  // 在 Electron 桌面客户端中，preload 会暴露 window.mtsDesktop。设置面板里
-  // 开启“自动刷新”并设置间隔（秒）后，主进程通过 IPC 把设置推送给本页面，
-  // 这里据此覆盖轮询间隔；关闭时回退到默认的 30 秒（POLL_INTERVAL_MS）。
-  let pollIntervalMs = POLL_INTERVAL_MS;
-  let pollTimer = null;
+  // --- 自动刷新定时器（仅当自动刷新开启且间隔 > 0 时存在） ----------------
+  let refreshTimer = null;
 
   // --- 小工具 -----------------------------------------------------------
 
@@ -418,7 +428,7 @@
     return "status-ok";
   }
 
-  // --- 显隐开关（localStorage 持久化） -----------------------------------
+  // --- 显隐开关（Electron settings.json IPC / 浏览器 localStorage 持久化） --
 
   function loadVisibility() {
     const visibility = {};
@@ -445,6 +455,32 @@
     }
   }
 
+  // 从设置对象（Electron settings.json）里同步显隐状态；返回是否读到了有效值。
+  function applyVisibilityFromSettings(rawVisibility) {
+    if (!rawVisibility || typeof rawVisibility !== "object" || Array.isArray(rawVisibility)) return false;
+    let found = false;
+    for (const def of SOURCE_ORDER) {
+      if (typeof rawVisibility[def.key] === "boolean") {
+        state.visibility[def.key] = rawVisibility[def.key];
+        found = true;
+      }
+    }
+    if (found) {
+      saveVisibility(); // 同时镜像到 localStorage
+      applyVisibility();
+    }
+    return found;
+  }
+
+  // Electron 桌面端：把显隐状态写回 settings.json（通过 IPC）。
+  function persistVisibilityToDesktop() {
+    const bridge = window.mtsDesktop;
+    if (!state.isDesktop || !bridge || typeof bridge.saveSettings !== "function") return;
+    Promise.resolve(
+      bridge.saveSettings({ sourceVisibility: { ...state.visibility } })
+    ).catch((err) => console.warn("保存数据源显隐设置到 settings.json 失败：", err));
+  }
+
   function buildToggles() {
     const container = document.getElementById("source-toggles");
     for (const def of SOURCE_ORDER) {
@@ -459,6 +495,7 @@
       checkbox.addEventListener("change", () => {
         state.visibility[def.key] = checkbox.checked;
         saveVisibility();
+        persistVisibilityToDesktop();
         applyVisibility();
       });
 
@@ -681,15 +718,15 @@
     applyVisibility();
   }
 
-  // --- 拉取 /api/status 与手动刷新 ---------------------------------------
+  // --- 状态读取（GET /api/status）与按需刷新（POST /api/refresh） ---------
 
   const refreshBtn = document.getElementById("refresh-btn");
   const refreshLabel = refreshBtn.querySelector(".refresh-label");
   const globalUpdatedEl = document.getElementById("global-updated");
   const fetchErrorEl = document.getElementById("fetch-error");
   const pollIndicator = document.getElementById("poll-indicator");
-  const refreshIntervalLabel = document.getElementById("refresh-interval-label");
-  const backendPollLabel = document.getElementById("backend-poll-label");
+  const refreshPolicyLabel = document.getElementById("refresh-policy-label");
+  const settingsBtn = document.getElementById("settings-btn");
 
   function setBusy(busy) {
     refreshBtn.disabled = busy;
@@ -698,38 +735,77 @@
     pollIndicator.classList.toggle("is-fetching", busy);
   }
 
-  async function fetchStatus() {
-    const resp = await fetch("/api/status", { cache: "no-store" });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const data = await resp.json();
+  function validateStatusPayload(data) {
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       throw new Error("响应不是预期的 JSON 对象");
     }
     return data;
   }
 
-  function poll() {
+  async function fetchStatus() {
+    const resp = await fetch("/api/status", { cache: "no-store" });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return validateStatusPayload(await resp.json());
+  }
+
+  async function postRefresh(sources) {
+    const resp = await fetch("/api/refresh", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sources }),
+      cache: "no-store",
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return validateStatusPayload(await resp.json());
+  }
+
+  // 当前勾选显示的数据源 key 列表（按固定显示顺序）。
+  function getVisibleSources() {
+    return SOURCE_ORDER.filter((def) => state.visibility[def.key] !== false).map((def) => def.key);
+  }
+
+  function retryHint() {
+    const s = state.refreshSettings;
+    if (s.autoRefresh && s.autoRefreshIntervalSec > 0) {
+      return `${s.autoRefreshIntervalSec} 秒后自动重试，也可点击“手动刷新”立即重试。`;
+    }
+    return "自动刷新已关闭，可点击“手动刷新”重试。";
+  }
+
+  function markSuccess(data, { clockText, titleText }) {
+    render(data);
+    const now = new Date();
+    state.lastFetchAt = now.getTime();
+    globalUpdatedEl.textContent = `上次刷新：${formatClock(now)}`;
+    globalUpdatedEl.title = `${titleText}（${now.toLocaleString()}）`;
+    fetchErrorEl.hidden = true;
+    fetchErrorEl.textContent = "";
+    pollIndicator.classList.remove("has-error");
+    updateRefreshLabels();
+  }
+
+  function markFailure(err, actionText) {
+    const msg = err && err.message ? err.message : String(err);
+    console.error(`${actionText}失败：`, err);
+    pollIndicator.classList.add("has-error");
+    pollIndicator.title = `${actionText}失败，保留上次成功的数据`;
+    fetchErrorEl.hidden = false;
+    fetchErrorEl.textContent = `${actionText}失败（${msg}），已保留上次成功的数据；${retryHint()}`;
+  }
+
+  // 页面加载时只读取一次后端缓存快照（不触发任何采集）。
+  function loadCachedStatus() {
     if (state.inFlight) return state.inFlight;
     state.inFlight = (async () => {
       setBusy(true);
       try {
         const data = await fetchStatus();
-        render(data);
-        const now = new Date();
-        state.lastFetchAt = now.getTime();
-        globalUpdatedEl.textContent = `上次刷新：${formatClock(now)}`;
-        globalUpdatedEl.title = `页面于 ${now.toLocaleString()} 重新读取 /api/status（后端缓存，不触发第三方采集）`;
-        fetchErrorEl.hidden = true;
-        fetchErrorEl.textContent = "";
-        pollIndicator.classList.remove("has-error");
-        pollIndicator.title = `每 ${Math.round(pollIntervalMs / 1000)} 秒读取一次后端缓存 /api/status`;
+        markSuccess(data, {
+          titleText: "页面加载时读取后端缓存 /api/status（不触发第三方采集）",
+        });
         return true;
       } catch (err) {
-        console.error("读取 /api/status 失败：", err);
-        pollIndicator.classList.add("has-error");
-        pollIndicator.title = "读取 /api/status 失败，保留上次成功的数据";
-        fetchErrorEl.hidden = false;
-        fetchErrorEl.textContent = `读取 /api/status 失败（${err && err.message ? err.message : err}），已保留上次成功的数据；${Math.round(pollIntervalMs / 1000)} 秒后自动重试，也可点击“手动刷新”立即重试。`;
+        markFailure(err, "读取 /api/status");
         return false;
       } finally {
         setBusy(false);
@@ -739,91 +815,268 @@
     return state.inFlight;
   }
 
-  // --- 轮询间隔控制 / Electron 桌面端设置桥接 ----------------------------
-
-  function updatePollIntervalLabels() {
-    const seconds = Math.max(1, Math.round(pollIntervalMs / 1000));
-    if (refreshIntervalLabel) refreshIntervalLabel.textContent = `${seconds} 秒`;
-    if (pollIndicator) pollIndicator.title = `每 ${seconds} 秒读取一次后端缓存 /api/status`;
+  // 手动刷新与自动刷新都走这里：只把“当前显示的数据源”发给 POST /api/refresh。
+  function refreshVisibleSources() {
+    if (state.inFlight) return state.inFlight;
+    const sources = getVisibleSources();
+    state.inFlight = (async () => {
+      setBusy(true);
+      try {
+        const data = await postRefresh(sources);
+        const sourceText = sources.length ? `采集：${sources.join("、")}` : "当前没有显示的数据源";
+        markSuccess(data, {
+          titleText: `已触发 POST /api/refresh（${sourceText}）`,
+        });
+        return true;
+      } catch (err) {
+        markFailure(err, "刷新");
+        return false;
+      } finally {
+        setBusy(false);
+        state.inFlight = null;
+      }
+    })();
+    return state.inFlight;
   }
 
-  // 应用新的轮询间隔（毫秒）并重建定时器。最小 1 秒。
-  function applyPollInterval(ms) {
-    const next = Number(ms);
-    if (!Number.isFinite(next) || next < 1000) return;
-    pollIntervalMs = Math.round(next);
-    updatePollIntervalLabels();
-    if (pollTimer !== null) {
-      clearInterval(pollTimer);
-      pollTimer = null;
+  // --- 刷新设置（Electron IPC / 浏览器 localStorage）与自动刷新定时器 ------
+
+  function sanitizeRefreshSettings(raw) {
+    const out = { ...DEFAULT_REFRESH_SETTINGS };
+    if (raw && typeof raw === "object") {
+      if (typeof raw.autoRefresh === "boolean") out.autoRefresh = raw.autoRefresh;
+      const n = Number(raw.autoRefreshIntervalSec);
+      if (Number.isFinite(n)) {
+        const rounded = Math.round(n);
+        if (rounded >= MIN_INTERVAL_SEC && rounded <= MAX_INTERVAL_SEC) {
+          out.autoRefreshIntervalSec = rounded;
+        }
+      }
     }
-    pollTimer = setInterval(() => {
-      if (document.hidden) return; // 后台窗口不轮询
-      poll();
-    }, pollIntervalMs);
+    return out;
   }
 
-  // 把 Electron 设置映射为实际轮询间隔：
-  //   自动刷新开启 -> 使用设置面板里的秒数（覆盖默认的 30 秒）；
-  //   自动刷新关闭 -> 回退到前端默认的 30 秒。
+  function loadRefreshSettingsLocal() {
+    try {
+      const raw = localStorage.getItem(REFRESH_SETTINGS_STORAGE_KEY);
+      if (!raw) return { ...DEFAULT_REFRESH_SETTINGS };
+      return sanitizeRefreshSettings(JSON.parse(raw));
+    } catch (err) {
+      console.warn("读取自动刷新设置失败，使用默认设置（自动刷新关闭）：", err);
+      return { ...DEFAULT_REFRESH_SETTINGS };
+    }
+  }
+
+  function saveRefreshSettingsLocal() {
+    try {
+      localStorage.setItem(REFRESH_SETTINGS_STORAGE_KEY, JSON.stringify(state.refreshSettings));
+    } catch (err) {
+      console.warn("保存自动刷新设置失败（本次会话内仍生效）：", err);
+    }
+  }
+
+  function updateRefreshLabels() {
+    const s = state.refreshSettings;
+    const enabled = s.autoRefresh === true && s.autoRefreshIntervalSec > 0;
+    if (refreshPolicyLabel) {
+      refreshPolicyLabel.textContent = enabled
+        ? `自动刷新开启：每 ${s.autoRefreshIntervalSec} 秒刷新当前显示的数据源`
+        : "自动刷新已关闭（仅点击“手动刷新”时更新当前显示的数据源）";
+    }
+    if (pollIndicator) {
+      pollIndicator.classList.toggle("is-idle", !enabled);
+      pollIndicator.title = enabled
+        ? `每 ${s.autoRefreshIntervalSec} 秒对当前显示的数据源触发一次采集`
+        : "自动刷新已关闭（仅在点击“手动刷新”时更新）";
+    }
+  }
+
+  function clearAutoRefreshTimer() {
+    if (refreshTimer !== null) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+  }
+
+  // 自动刷新关闭或间隔 <= 0 时完全不创建定时器（无任何轮询）。
+  function scheduleAutoRefresh() {
+    clearAutoRefreshTimer();
+    const s = state.refreshSettings;
+    if (s.autoRefresh !== true) return;
+    const sec = Number(s.autoRefreshIntervalSec);
+    if (!Number.isFinite(sec) || sec <= 0) return;
+    refreshTimer = setInterval(() => {
+      // 每次触发时都重新读取当前显隐状态，只刷新显示中的数据源。
+      refreshVisibleSources();
+    }, Math.round(sec) * 1000);
+  }
+
+  // 应用刷新设置；persistLocal=true 时写入 localStorage（浏览器独立模式）。
+  function applyRefreshSettings(raw, { persistLocal = false } = {}) {
+    const next = sanitizeRefreshSettings(raw);
+    state.refreshSettings = next;
+    state.refreshSettingsKey = `${next.autoRefresh}|${next.autoRefreshIntervalSec}`;
+    if (persistLocal) saveRefreshSettingsLocal();
+    updateRefreshLabels();
+    scheduleAutoRefresh();
+  }
+
+  // --- 浏览器独立模式的设置弹层（无 Electron 时用 localStorage 持久化） ----
+
+  const standaloneModal = document.getElementById("settings-modal");
+  const standaloneAutoRefreshEl = document.getElementById("standalone-auto-refresh");
+  const standaloneIntervalEl = document.getElementById("standalone-interval-sec");
+  const standaloneStatusEl = document.getElementById("standalone-settings-status");
+  const standaloneSaveBtn = document.getElementById("standalone-settings-save");
+  const standaloneCancelBtn = document.getElementById("standalone-settings-cancel");
+
+  function setStandaloneStatus(text, kind) {
+    if (!standaloneStatusEl) return;
+    standaloneStatusEl.textContent = text || "";
+    standaloneStatusEl.className = `settings-status${kind ? ` is-${kind}` : ""}`;
+  }
+
+  function syncStandaloneIntervalEnabled() {
+    if (standaloneAutoRefreshEl && standaloneIntervalEl) {
+      standaloneIntervalEl.disabled = !standaloneAutoRefreshEl.checked;
+    }
+  }
+
+  function closeStandaloneSettingsModal() {
+    if (standaloneModal) standaloneModal.hidden = true;
+  }
+
+  function openStandaloneSettingsModal() {
+    if (!standaloneModal) return;
+    standaloneAutoRefreshEl.checked = state.refreshSettings.autoRefresh === true;
+    standaloneIntervalEl.value = String(
+      state.refreshSettings.autoRefreshIntervalSec || DEFAULT_REFRESH_SETTINGS.autoRefreshIntervalSec
+    );
+    syncStandaloneIntervalEnabled();
+    setStandaloneStatus("");
+    standaloneModal.hidden = false;
+    standaloneAutoRefreshEl.focus();
+  }
+
+  function saveStandaloneSettings() {
+    const raw = standaloneIntervalEl.value.trim();
+    const interval = Number(raw);
+    if (
+      !raw ||
+      !Number.isFinite(interval) ||
+      !Number.isInteger(interval) ||
+      interval < MIN_INTERVAL_SEC ||
+      interval > MAX_INTERVAL_SEC
+    ) {
+      setStandaloneStatus(`刷新间隔需为 ${MIN_INTERVAL_SEC}–${MAX_INTERVAL_SEC} 之间的整数（秒）。`, "error");
+      standaloneIntervalEl.focus();
+      return;
+    }
+    applyRefreshSettings(
+      { autoRefresh: standaloneAutoRefreshEl.checked, autoRefreshIntervalSec: interval },
+      { persistLocal: true }
+    );
+    closeStandaloneSettingsModal();
+  }
+
+  function bindStandaloneSettingsModal() {
+    if (!standaloneModal) return;
+    standaloneAutoRefreshEl.addEventListener("change", () => {
+      syncStandaloneIntervalEnabled();
+      setStandaloneStatus("");
+    });
+    standaloneIntervalEl.addEventListener("input", () => setStandaloneStatus(""));
+    standaloneSaveBtn.addEventListener("click", saveStandaloneSettings);
+    standaloneCancelBtn.addEventListener("click", closeStandaloneSettingsModal);
+    standaloneModal.addEventListener("click", (event) => {
+      if (event.target === standaloneModal) closeStandaloneSettingsModal();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !standaloneModal.hidden) {
+        event.preventDefault();
+        closeStandaloneSettingsModal();
+      }
+    });
+  }
+
+  // --- Electron 桌面端设置桥接（autoRefresh + interval + sourceVisibility） --
+
   function applyDesktopSettings(settings) {
     if (!settings || typeof settings !== "object") return;
-    const seconds = Number(settings.autoRefreshIntervalSec);
-    const overrideMs =
-      settings.autoRefresh === true && Number.isFinite(seconds) && seconds >= 1 ? seconds * 1000 : null;
-    applyPollInterval(overrideMs !== null ? overrideMs : POLL_INTERVAL_MS);
+    applyVisibilityFromSettings(settings.sourceVisibility);
+    const next = sanitizeRefreshSettings(settings);
+    const key = `${next.autoRefresh}|${next.autoRefreshIntervalSec}`;
+    // 仅显隐状态变化时不要重建定时器（避免已开启的自动刷新倒计时被重置）。
+    if (key === state.refreshSettingsKey) return;
+    state.refreshSettings = next;
+    state.refreshSettingsKey = key;
+    updateRefreshLabels();
+    scheduleAutoRefresh();
+  }
+
+  function openSettings() {
+    const bridge = window.mtsDesktop;
+    if (state.isDesktop && bridge && typeof bridge.openSettings === "function") {
+      bridge.openSettings();
+      return;
+    }
+    openStandaloneSettingsModal();
   }
 
   function initDesktopBridge() {
     const bridge = window.mtsDesktop;
     if (!bridge || typeof bridge !== "object") return;
 
-    // “设置”按钮只在桌面客户端中显示；普通浏览器访问时仪表盘保持原样。
-    const settingsBtn = document.getElementById("settings-btn");
-    if (settingsBtn) {
-      settingsBtn.hidden = false;
-      settingsBtn.addEventListener("click", () => {
-        if (typeof bridge.openSettings === "function") bridge.openSettings();
-      });
-    }
-
     if (typeof bridge.onSettingsChanged === "function") {
       bridge.onSettingsChanged((settings) => applyDesktopSettings(settings));
     }
     if (typeof bridge.getSettings === "function") {
       Promise.resolve(bridge.getSettings())
-        .then((settings) => applyDesktopSettings(settings))
-        .catch((err) => console.warn("读取桌面端设置失败，使用默认轮询间隔：", err));
+        .then((settings) => {
+          const hadVisibility = applyVisibilityFromSettings(settings && settings.sourceVisibility);
+          applyDesktopSettings(settings);
+          // 从旧版本升级（settings.json 里还没有显隐状态）时，把 localStorage
+          // 里已有的显隐偏好迁移保存进 settings.json。
+          if (!hadVisibility && typeof bridge.saveSettings === "function") {
+            Promise.resolve(
+              bridge.saveSettings({ sourceVisibility: { ...state.visibility } })
+            ).catch((err) => console.warn("迁移数据源显隐设置到 settings.json 失败：", err));
+          }
+        })
+        .catch((err) => console.warn("读取桌面端设置失败，使用默认刷新设置（自动刷新关闭）：", err));
     }
   }
 
   function init() {
+    state.isDesktop = !!(window.mtsDesktop && typeof window.mtsDesktop === "object");
     state.visibility = loadVisibility();
-    backendPollLabel.textContent = `${BACKEND_POLL_MINUTES} 分钟`;
+    // Electron 中的自动刷新设置以 settings.json 为准（等待 IPC 读取）；
+    // 浏览器独立模式从 localStorage 读取。
+    state.refreshSettings = state.isDesktop ? { ...DEFAULT_REFRESH_SETTINGS } : loadRefreshSettingsLocal();
+    state.refreshSettingsKey = "";
 
     buildToggles();
     buildCards();
     applyVisibility();
     render(null); // 初始占位：全部卡片“等待中”
 
+    // 设置按钮在桌面端打开独立设置窗口，在浏览器中打开本地设置弹层。
+    settingsBtn.hidden = false;
+    settingsBtn.addEventListener("click", openSettings);
+    bindStandaloneSettingsModal();
+
     refreshBtn.addEventListener("click", () => {
-      poll();
+      refreshVisibleSources();
     });
 
-    // 首次立即读取后端缓存。
-    poll();
+    // 首次只读取后端缓存快照（不采集）；真正的采集由自动刷新/手动刷新触发。
+    loadCachedStatus();
 
-    // 前端自动刷新：默认每 30 秒重读 /api/status（只读后端缓存，安全）。
-    // Electron 桌面端若开启了“自动刷新”，会通过 IPC 覆盖这个间隔。
-    applyPollInterval(POLL_INTERVAL_MS);
+    updateRefreshLabels();
+    if (!state.isDesktop) {
+      scheduleAutoRefresh();
+    }
     initDesktopBridge();
-
-    // 切回前台时，如果已经超过一个刷新间隔，立即补读一次。
-    document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && Date.now() - state.lastFetchAt >= pollIntervalMs) {
-        poll();
-      }
-    });
   }
 
   init();

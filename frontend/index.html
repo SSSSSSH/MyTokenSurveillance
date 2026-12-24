@@ -17,12 +17,12 @@
       <div class="header-controls">
         <div class="refresh-row">
           <span id="global-updated" class="global-updated">上次刷新：--</span>
-          <span id="poll-indicator" class="poll-indicator" title="每 30 秒读取一次后端缓存 /api/status" aria-hidden="true"></span>
-          <button id="refresh-btn" class="refresh-btn" type="button" title="立即重新读取 /api/status（只读后端缓存，不触发第三方采集）">
+          <span id="poll-indicator" class="poll-indicator is-idle" title="自动刷新已关闭（仅在点击“手动刷新”时更新）" aria-hidden="true"></span>
+          <button id="refresh-btn" class="refresh-btn" type="button" title="立即触发一次采集（仅当前勾选显示的数据源，POST /api/refresh）">
             <span class="refresh-icon" aria-hidden="true">⟳</span>
             <span class="refresh-label">手动刷新</span>
           </button>
-          <button id="settings-btn" class="settings-btn" type="button" title="打开设置（自动刷新开关与间隔）" hidden>
+          <button id="settings-btn" class="settings-btn" type="button" title="打开设置（自动刷新开关与间隔）">
             <span class="settings-icon" aria-hidden="true">⚙</span>
             <span>设置</span>
           </button>
@@ -47,12 +47,32 @@
 
     <footer class="page-footer">
       <p class="refresh-note">
-        前端每 <strong id="refresh-interval-label">30 秒</strong> 自动读取一次后端缓存
-        <code>/api/status</code>（仅读缓存、瞬时完成，不调用任何第三方接口，不会触发 TuziAPI
-        滑块验证码限流或风控）；后端采集间隔保持 <strong id="backend-poll-label">5 分钟</strong>
-        （<code>POLL_INTERVAL_MINUTES</code>），避免频繁拉起 Codex / Antigravity CLI 进程或触发风控。
+        后端不再自行定时采集；刷新由前端控制：<strong id="refresh-policy-label">自动刷新已关闭（仅点击“手动刷新”时更新当前显示的数据源）</strong>。
+        每次自动或手动刷新只会请求当前勾选显示的数据源（<code>POST /api/refresh</code>），隐藏的数据源不会被轮询或更新；
+        刷新开关与间隔可在右上角“设置”中调整。
       </p>
     </footer>
+  </div>
+
+  <!-- 浏览器独立模式（非 Electron）的设置弹层：设置保存在 localStorage。 -->
+  <div id="settings-modal" class="settings-modal" hidden>
+    <div class="settings-dialog" role="dialog" aria-modal="true" aria-labelledby="standalone-settings-title">
+      <h2 id="standalone-settings-title">刷新设置</h2>
+      <p class="settings-dialog-hint">浏览器独立模式：设置保存在本机 localStorage。桌面客户端请使用独立设置窗口。</p>
+      <label class="settings-check">
+        <input id="standalone-auto-refresh" type="checkbox" />
+        <span>自动刷新（只刷新当前显示的数据源）</span>
+      </label>
+      <div class="settings-interval">
+        <label for="standalone-interval-sec">刷新间隔（秒）</label>
+        <input id="standalone-interval-sec" type="number" min="1" max="86400" step="1" inputmode="numeric" value="60" />
+      </div>
+      <div id="standalone-settings-status" class="settings-status" role="status" aria-live="polite"></div>
+      <div class="settings-dialog-actions">
+        <button id="standalone-settings-cancel" class="modal-btn" type="button">取消</button>
+        <button id="standalone-settings-save" class="modal-btn primary" type="button">保存</button>
+      </div>
+    </div>
   </div>
 
   <script src="/static/app.js"></script>

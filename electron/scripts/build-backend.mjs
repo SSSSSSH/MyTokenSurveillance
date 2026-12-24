@@ -110,8 +110,6 @@ const pyinstallerArgs = [
   // uvicorn picks protocol/loop implementations dynamically at runtime.
   "--collect-submodules",
   "uvicorn",
-  "--collect-submodules",
-  "apscheduler",
   // pywinpty ships winpty-agent.exe / winpty.dll as package data (used by
   // the Codex and Antigravity collectors to drive their CLIs under ConPTY).
   "--collect-all",
@@ -120,10 +118,6 @@ const pyinstallerArgs = [
   "PIL.Image",
   "--hidden-import",
   "PIL.ImageFilter",
-  "--hidden-import",
-  "apscheduler.triggers.interval",
-  "--hidden-import",
-  "apscheduler.executors.asyncio",
   path.join(electronDir, "backend_entry.py"),
 ];
 

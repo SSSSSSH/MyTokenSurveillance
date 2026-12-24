@@ -9,8 +9,9 @@
  *   2. 用 BrowserWindow 加载 http://127.0.0.1:<随机端口>/ 展示现有仪表盘；
  *   3. 应用退出（托盘“退出”/菜单退出/系统注销）时，干净地关闭后端子进程；
  *   4. 设置面板（应用菜单“设置…”、托盘菜单“设置…”或仪表盘右上角“设置”按钮）
- *      管理自动刷新开关与间隔，保存到 userData/settings.json 并通过 IPC 通知
- *      渲染进程调整前端轮询间隔；
+ *      管理自动刷新开关与间隔；数据源显隐状态也一并保存到 userData/settings.json
+ *      并通过 IPC 同步给渲染进程。后端不再自行定时采集，前端只在自动刷新开启时
+ *      按设置的间隔只刷新当前显示的数据源（POST /api/refresh）；
  *   5. 系统托盘图标：关闭窗口时最小化到托盘而不是退出，“打开”恢复窗口，
  *      “退出”才真正退出。
  *
@@ -33,10 +34,14 @@ const net = require("node:net");
 const path = require("node:path");
 
 const APP_NAME = "MyTokenSurveillance";
+const SOURCE_KEYS = ["codex", "deepseek", "tuziapi", "antigravity", "github_copilot", "vpn_traffic"];
 const DEFAULT_SETTINGS = Object.freeze({
-  // 自动刷新默认关闭：关闭时沿用仪表盘自带的 30 秒前端轮询。
+  // 自动刷新默认关闭：关闭时仪表盘不做任何定时请求，仅手动刷新。
   autoRefresh: false,
   autoRefreshIntervalSec: 60,
+  // 数据源显隐状态（6 个开关）。null 表示 settings.json 里尚未保存过，
+  // 仪表盘会先回退到 localStorage 的旧偏好并立即迁移写回这里。
+  sourceVisibility: null,
 });
 const MIN_INTERVAL_SEC = 1;
 const MAX_INTERVAL_SEC = 86400;
@@ -124,7 +129,16 @@ function sanitizeSettings(raw) {
     if (Number.isFinite(n)) {
       out.autoRefreshIntervalSec = Math.min(MAX_INTERVAL_SEC, Math.max(MIN_INTERVAL_SEC, Math.round(n)));
     }
+    const visibility = sanitizeSourceVisibility(raw.sourceVisibility);
+    if (visibility) out.sourceVisibility = visibility;
   }
+  return out;
+}
+
+function sanitizeSourceVisibility(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {};
+  for (const key of SOURCE_KEYS) out[key] = typeof raw[key] === "boolean" ? raw[key] : true;
   return out;
 }
 
@@ -453,7 +467,7 @@ async function startBackend() {
     const child = spawn(exePath, [], {
       cwd: dataDir,
       env: {
-        // .env 提供采集器凭据 / POLL_INTERVAL_MINUTES 等；当前进程环境优先，
+        // .env 提供采集器凭据等；当前进程环境优先，
         // HOST/PORT 与缓存路径由 Electron 强制指定。
         ...dotenvVars,
         ...process.env,
@@ -543,6 +557,9 @@ function createMainWindow(port) {
       nodeIntegration: false,
       sandbox: true,
       spellcheck: false,
+      // 关闭后台节流：窗口最小化到托盘时，前端按用户设置的间隔自动刷新
+      // 仍能准时触发（监控类应用需要后台继续刷新）。
+      backgroundThrottling: false,
     },
   });
 
@@ -628,7 +645,7 @@ function openSettingsWindow() {
   const parent = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : undefined;
   settingsWindow = new BrowserWindow({
     width: 500,
-    height: 440,
+    height: 470,
     resizable: false,
     maximizable: false,
     minimizable: false,
@@ -751,6 +768,13 @@ function registerIpcHandlers() {
         };
       }
       next.autoRefreshIntervalSec = n;
+    }
+    if (patch.sourceVisibility !== undefined) {
+      const visibility = sanitizeSourceVisibility(patch.sourceVisibility);
+      if (!visibility) {
+        return { ok: false, error: "无效的数据源显示设置" };
+      }
+      next.sourceVisibility = visibility;
     }
     settings = sanitizeSettings(next);
     try {

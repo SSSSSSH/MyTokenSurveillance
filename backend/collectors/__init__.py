@@ -9,9 +9,9 @@ To add a new source:
      `codex.py`/`deepseek.py`/etc for worked examples).
   2. Import it below and add it to COLLECTORS.
 
-Nothing else needs to change -- the scheduler and the /api/status
-endpoint iterate over COLLECTORS automatically, and a failing collector
-only affects its own entry (see `run_collector_safely`).
+Nothing else needs to change -- the on-demand refresh helper and the
+/api/refresh endpoint iterate over COLLECTORS automatically, and a failing
+collector only affects its own entry (see `run_collector_safely`).
 """
 
 from __future__ import annotations
