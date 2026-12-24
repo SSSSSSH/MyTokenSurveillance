@@ -1,0 +1,95 @@
+{
+  "name": "mytokensurveillance-desktop",
+  "productName": "MyTokenSurveillance",
+  "version": "1.0.0",
+  "description": "MyTokenSurveillance 桌面客户端：Electron 窗口 + 内置冻结的 FastAPI 后端，单文件 Windows 分发",
+  "main": "main.js",
+  "private": true,
+  "author": "MyTokenSurveillance",
+  "license": "UNLICENSED",
+  "scripts": {
+    "start": "electron .",
+    "backend": "node scripts/build-backend.mjs",
+    "icons": ".venv\\Scripts\\python.exe scripts\\make_icons.py",
+    "pack": "npm run backend && electron-builder --win --dir",
+    "dist": "npm run backend && electron-builder --win",
+    "dist:nsis": "npm run backend && electron-builder --win nsis",
+    "dist:portable": "npm run backend && electron-builder --win portable"
+  },
+  "devDependencies": {
+    "electron": "43.1.0",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "com.mytokensurveillance.desktop",
+    "productName": "MyTokenSurveillance",
+    "copyright": "MyTokenSurveillance",
+    "directories": {
+      "output": "dist",
+      "buildResources": "assets"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "settings.html",
+      "settings.js",
+      "splash.html",
+      "assets/**/*"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "assets/**/*"
+    ],
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
+    "extraResources": [
+      {
+        "from": "backend-dist/mts-backend.exe",
+        "to": "backend/mts-backend.exe"
+      },
+      {
+        "from": "resources",
+        "to": ".",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "assets/icon.ico",
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "MyTokenSurveillance",
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "language": "2052",
+      "artifactName": "MyTokenSurveillance-${version}-setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "MyTokenSurveillance-${version}-portable.${ext}"
+    }
+  }
+}

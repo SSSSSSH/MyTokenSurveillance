@@ -85,6 +85,13 @@
     lastFetchAt: 0, // 上次成功读取 /api/status 的时间戳（ms）
   };
 
+  // --- 自动刷新间隔（默认 30 秒；桌面客户端可由设置面板覆盖） ------------
+  // 在 Electron 桌面客户端中，preload 会暴露 window.mtsDesktop。设置面板里
+  // 开启“自动刷新”并设置间隔（秒）后，主进程通过 IPC 把设置推送给本页面，
+  // 这里据此覆盖轮询间隔；关闭时回退到默认的 30 秒（POLL_INTERVAL_MS）。
+  let pollIntervalMs = POLL_INTERVAL_MS;
+  let pollTimer = null;
+
   // --- 小工具 -----------------------------------------------------------
 
   function pad2(n) {
@@ -715,14 +722,14 @@
         fetchErrorEl.hidden = true;
         fetchErrorEl.textContent = "";
         pollIndicator.classList.remove("has-error");
-        pollIndicator.title = `每 ${Math.round(POLL_INTERVAL_MS / 1000)} 秒读取一次后端缓存 /api/status`;
+        pollIndicator.title = `每 ${Math.round(pollIntervalMs / 1000)} 秒读取一次后端缓存 /api/status`;
         return true;
       } catch (err) {
         console.error("读取 /api/status 失败：", err);
         pollIndicator.classList.add("has-error");
         pollIndicator.title = "读取 /api/status 失败，保留上次成功的数据";
         fetchErrorEl.hidden = false;
-        fetchErrorEl.textContent = `读取 /api/status 失败（${err && err.message ? err.message : err}），已保留上次成功的数据；${Math.round(POLL_INTERVAL_MS / 1000)} 秒后自动重试，也可点击“手动刷新”立即重试。`;
+        fetchErrorEl.textContent = `读取 /api/status 失败（${err && err.message ? err.message : err}），已保留上次成功的数据；${Math.round(pollIntervalMs / 1000)} 秒后自动重试，也可点击“手动刷新”立即重试。`;
         return false;
       } finally {
         setBusy(false);
@@ -732,9 +739,66 @@
     return state.inFlight;
   }
 
+  // --- 轮询间隔控制 / Electron 桌面端设置桥接 ----------------------------
+
+  function updatePollIntervalLabels() {
+    const seconds = Math.max(1, Math.round(pollIntervalMs / 1000));
+    if (refreshIntervalLabel) refreshIntervalLabel.textContent = `${seconds} 秒`;
+    if (pollIndicator) pollIndicator.title = `每 ${seconds} 秒读取一次后端缓存 /api/status`;
+  }
+
+  // 应用新的轮询间隔（毫秒）并重建定时器。最小 1 秒。
+  function applyPollInterval(ms) {
+    const next = Number(ms);
+    if (!Number.isFinite(next) || next < 1000) return;
+    pollIntervalMs = Math.round(next);
+    updatePollIntervalLabels();
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    pollTimer = setInterval(() => {
+      if (document.hidden) return; // 后台窗口不轮询
+      poll();
+    }, pollIntervalMs);
+  }
+
+  // 把 Electron 设置映射为实际轮询间隔：
+  //   自动刷新开启 -> 使用设置面板里的秒数（覆盖默认的 30 秒）；
+  //   自动刷新关闭 -> 回退到前端默认的 30 秒。
+  function applyDesktopSettings(settings) {
+    if (!settings || typeof settings !== "object") return;
+    const seconds = Number(settings.autoRefreshIntervalSec);
+    const overrideMs =
+      settings.autoRefresh === true && Number.isFinite(seconds) && seconds >= 1 ? seconds * 1000 : null;
+    applyPollInterval(overrideMs !== null ? overrideMs : POLL_INTERVAL_MS);
+  }
+
+  function initDesktopBridge() {
+    const bridge = window.mtsDesktop;
+    if (!bridge || typeof bridge !== "object") return;
+
+    // “设置”按钮只在桌面客户端中显示；普通浏览器访问时仪表盘保持原样。
+    const settingsBtn = document.getElementById("settings-btn");
+    if (settingsBtn) {
+      settingsBtn.hidden = false;
+      settingsBtn.addEventListener("click", () => {
+        if (typeof bridge.openSettings === "function") bridge.openSettings();
+      });
+    }
+
+    if (typeof bridge.onSettingsChanged === "function") {
+      bridge.onSettingsChanged((settings) => applyDesktopSettings(settings));
+    }
+    if (typeof bridge.getSettings === "function") {
+      Promise.resolve(bridge.getSettings())
+        .then((settings) => applyDesktopSettings(settings))
+        .catch((err) => console.warn("读取桌面端设置失败，使用默认轮询间隔：", err));
+    }
+  }
+
   function init() {
     state.visibility = loadVisibility();
-    refreshIntervalLabel.textContent = `${Math.round(POLL_INTERVAL_MS / 1000)} 秒`;
     backendPollLabel.textContent = `${BACKEND_POLL_MINUTES} 分钟`;
 
     buildToggles();
@@ -749,15 +813,14 @@
     // 首次立即读取后端缓存。
     poll();
 
-    // 前端自动刷新：每 30 秒重读 /api/status（只读后端缓存，安全）。
-    setInterval(() => {
-      if (document.hidden) return; // 后台标签页不轮询
-      poll();
-    }, POLL_INTERVAL_MS);
+    // 前端自动刷新：默认每 30 秒重读 /api/status（只读后端缓存，安全）。
+    // Electron 桌面端若开启了“自动刷新”，会通过 IPC 覆盖这个间隔。
+    applyPollInterval(POLL_INTERVAL_MS);
+    initDesktopBridge();
 
     // 切回前台时，如果已经超过一个刷新间隔，立即补读一次。
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && Date.now() - state.lastFetchAt >= POLL_INTERVAL_MS) {
+      if (!document.hidden && Date.now() - state.lastFetchAt >= pollIntervalMs) {
         poll();
       }
     });

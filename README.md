@@ -42,6 +42,10 @@ data/                  created at runtime; holds snapshot_cache.json (gitignored
 .env.example           env vars every collector will need
 .env                    your local copy (gitignored, created automatically by start scripts)
 start.ps1 / start.bat   Windows start scripts (venv + pip install + uvicorn)
+electron/               Windows 桌面客户端（Electron + PyInstaller 冻结后端），
+                       package.json / main.js / preload.js / settings.html /
+                       scripts/build-backend.mjs / assets/ 图标
+BUILD.md               桌面客户端 .exe 的构建与打包说明
 ```
 
 ## How it fits together
@@ -121,6 +125,15 @@ start.ps1 / start.bat   Windows start scripts (venv + pip install + uvicorn)
   `POLL_INTERVAL_MINUTES` to 30 seconds (it is expressed in whole minutes
   anyway); keep the backend at 5 minutes and the frontend at 30 seconds.
   This note is also shown in the page footer.
+- **Desktop app auto-refresh override:** in the Windows desktop client
+  (`electron/`, see [BUILD.md](BUILD.md)), the settings panel (应用 → 设置…,
+  the tray's 设置…, or the ⚙ 设置 button in the header) has an **自动刷新**
+  toggle with an interval in seconds (default OFF, 60s stored). OFF keeps the
+  default 30-second frontend polling above; ON overrides the frontend polling
+  interval via IPC from the Electron main process to `app.js`, and the footer
+  label updates accordingly. The setting is persisted in
+  `%APPDATA%\MyTokenSurveillance\settings.json` and has no effect when the
+  dashboard is opened in a normal browser.
 
 ## Setup & run (Windows)
 
@@ -146,6 +159,27 @@ Either script will, on first run:
    from `.env` (defaults to `127.0.0.1:8000`).
 
 Then open **http://127.0.0.1:8000/** in a browser.
+
+### Windows 桌面客户端（单文件 .exe，无需单独安装 Python/Node）
+
+`electron/` 目录可以把后端 + 仪表盘打包成一个 Windows 桌面程序：应用自己
+在随机空闲端口上启动内置的 FastAPI 后端，然后用应用窗口加载现有仪表盘，
+关闭窗口时最小化到系统托盘，托盘/应用菜单提供“设置…”（自动刷新开关与
+间隔，默认关闭、沿用 30 秒前端轮询；开启后按设置的秒数覆盖轮询间隔并保存
+在 `%APPDATA%\MyTokenSurveillance\settings.json`）和“退出”（干净关闭后端）。
+
+```powershell
+# 构建机一次性准备（详见 BUILD.md）
+uv venv .venv
+uv pip install --python .venv\Scripts\python.exe -r requirements.txt pyinstaller
+cd electron
+npm install
+
+# 生成 electron/dist/MyTokenSurveillance-<version>-setup.exe 与 -portable.exe
+npm run dist
+```
+
+完整的打包原理、`.env` 查找顺序、产物说明与注意事项见 **[BUILD.md](BUILD.md)**。
 
 ### Manual setup (any OS)
 
