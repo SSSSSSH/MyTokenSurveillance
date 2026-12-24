@@ -1,19 +1,106 @@
 """
-DeepSeek collector (STUB).
+DeepSeek collector.
 
-Real implementation TODO: read account balance from DeepSeek's billing
-API using DEEPSEEK_API_KEY (see .env.example). This stub returns a
-hardcoded placeholder value for scaffolding/testing purposes.
+Reads the account balance from DeepSeek's official balance API:
+
+    GET https://api.deepseek.com/user/balance
+    Authorization: Bearer <DEEPSEEK_API_KEY>
+
+Response shape (per https://api-docs.deepseek.com/api/account/balance):
+
+    {
+      "is_available": true,
+      "balance_infos": [
+        {
+          "currency": "USD",
+          "total_balance": "12.34",
+          "granted_balance": "2.00",
+          "topped_up_balance": "10.34"
+        }
+      ]
+    }
+
+We report `total_balance` (as a float) from the first entry in
+`balance_infos`, with that entry's `currency` as the unit. If
+`balance_infos` has multiple entries (e.g. both CNY and USD), the first
+one is used; this dashboard shows a single number per source.
 """
 
 from __future__ import annotations
 
-from .base import CollectorResult, ok_result
+import os
+
+import httpx
+
+from .base import CollectorResult, error_result, ok_result
 
 SOURCE_NAME = "deepseek"
 
+BALANCE_URL = "https://api.deepseek.com/user/balance"
+REQUEST_TIMEOUT_SECONDS = 10
+DEFAULT_UNIT = "USD"
+
 
 async def collect() -> CollectorResult:
-    # TODO(real impl): call DeepSeek's API using os.environ["DEEPSEEK_API_KEY"],
-    # parse the remaining balance, and return ok_result(...) / error_result(...).
-    return ok_result(SOURCE_NAME, value=15.75, unit="USD", raw={"stub": True})
+    api_key = os.environ.get("DEEPSEEK_API_KEY")
+    if not api_key:
+        return error_result(
+            SOURCE_NAME,
+            unit=DEFAULT_UNIT,
+            error="DEEPSEEK_API_KEY is not set",
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS) as client:
+            response = await client.get(
+                BALANCE_URL,
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+    except httpx.TimeoutException as exc:
+        return error_result(SOURCE_NAME, unit=DEFAULT_UNIT, error=f"request timed out: {exc}")
+    except httpx.RequestError as exc:
+        return error_result(SOURCE_NAME, unit=DEFAULT_UNIT, error=f"network error: {exc}")
+
+    if response.status_code == 401:
+        return error_result(
+            SOURCE_NAME,
+            unit=DEFAULT_UNIT,
+            error="401 Unauthorized -- DEEPSEEK_API_KEY is invalid or expired",
+            raw=_safe_text(response),
+        )
+
+    if response.status_code != 200:
+        return error_result(
+            SOURCE_NAME,
+            unit=DEFAULT_UNIT,
+            error=f"unexpected HTTP status {response.status_code}",
+            raw=_safe_text(response),
+        )
+
+    try:
+        data = response.json()
+    except ValueError as exc:
+        return error_result(SOURCE_NAME, unit=DEFAULT_UNIT, error=f"response was not valid JSON: {exc}", raw=_safe_text(response))
+
+    try:
+        balance_infos = data["balance_infos"]
+        first = balance_infos[0]
+        value = float(first["total_balance"])
+        unit = str(first["currency"]) or DEFAULT_UNIT
+    except (KeyError, IndexError, TypeError, ValueError) as exc:
+        return error_result(
+            SOURCE_NAME,
+            unit=DEFAULT_UNIT,
+            error=f"unexpected response shape: {exc}",
+            raw=data,
+        )
+
+    return ok_result(SOURCE_NAME, value=value, unit=unit, raw=data)
+
+
+def _safe_text(response: httpx.Response) -> str:
+    """Best-effort response body for error context, bounded in size."""
+    try:
+        return response.text[:500]
+    except Exception:  # noqa: BLE001 - this is purely for debugging context
+        return ""
