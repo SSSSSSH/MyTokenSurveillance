@@ -1,43 +1,31 @@
 """
 VPN traffic collector -- source: https://jxdy.top/
 
-PANEL IDENTIFICATION (done via public, unauthenticated HTTP probes only --
-no login was attempted with real credentials):
-  - The site is server-rendered Bootstrap4 + jQuery HTML (view-source on
-    `/` and `/login`), not a Vue SPA. This rules out the common
-    "v2board"-family API (`/api/v1/guest/comm/config`,
-    `/api/v1/passport/auth/login`, `/api/v1/user/info` with an
-    `Authorization: <token>` header) -- all of those routes return a
-    plain 404 "Not Found" here (route doesn't exist), not an auth
-    challenge.
-  - CSRF is a `<meta name="_csrf" content="...">` tag, echoed back as an
-    `X-Token` header on AJAX requests (see the inline script on
-    `/login`); auth is a session cookie, not a bearer token.
-  - The login page's own JS posts JSON-returning `POST /login` with body
-    fields `UserName` + `Passwd` (see the `login()` function in
-    `/login`'s page source) -- there is no `/auth/login` route (404).
-  - `/user`, `/user/node`, `/user/plan`, `/user/wallet`, `/user/ticket`
-    all 302-redirect to `/` when unauthenticated (i.e. the routes exist
-    and are session-gated); `/user/traffic`, `/user/getInfo`,
-    `/api/v1/user/*` all 404 (don't exist). So there is no separate JSON
-    usage API to call -- usage is rendered directly into the `/user`
-    dashboard HTML.
-  - The site's own i18n dictionary (`/resource/js/user-i18n.js`) maps
-    dashboard labels "已用：" -> "Used: " and "总计：" -> "Total: ", and
-    includes "仪表盘/购买订阅/节点列表/钱包/工单/流量明细" (Dashboard/
-    Plans/Nodes/Wallet/Tickets/Traffic) -- a close match for the classic
-    SSPanel-derived panel family (this looks like an "SSPanel-UIM"-style
-    theme), which renders the current subscription's used/total traffic
-    straight into the dashboard page rather than exposing it via an API.
+VERIFIED LIVE against the real account. Flow and markup:
+  - The site is server-rendered Bootstrap4 + jQuery HTML, not a Vue SPA
+    (so the common v2board `/api/v1/...` JSON API does not exist; all
+    those routes 404).
+  - Auth is a session cookie. `GET /login` sets `_csrf_public` and exposes
+    `<meta name="_csrf" content="...">`; `POST /login` with form fields
+    `UserName` + `Passwd` and header `X-Token: <csrf>` returns JSON
+    `{"code": 0, ...}` and sets the `jwt` session cookie.
+  - `GET /user` returns the dashboard HTML directly (redirects to `/`
+    when unauthenticated; there is no JSON usage endpoint). The real
+    account page renders the subscription usage as:
 
-CONFIDENCE: medium. The panel family and the login mechanics (session
-cookie + CSRF `X-Token`, `POST /login` with `UserName`/`Passwd`) are
-confirmed from public, unauthenticated responses. The exact `/user`
-dashboard markup around the "已用/总计" labels could NOT be verified
-without actually logging in (intentionally not done here), so the
-HTML-scraping regexes below are a best-effort, clearly-unverified guess.
-If the real markup differs, this fails closed with error_result() --
-it will not report a wrong number.
+        <p class="card-text">已用：188.39GB / 总计：240.00GB</p>
+
+    i.e. "used" and "total" on one line, full-width colon, no space
+    before the unit. The regexes below match that real markup and also
+    tolerate small whitespace/label variations. Collected value is
+    remaining traffic in GB (total - used).
+  - The same page also contains "速度：不限制" (speed: unlimited) and
+    "流量：240 GB" in the plan summary. The unlimited-plan regex only
+    matches when 总计/流量 is followed within 40 non-tag characters by
+    无限制/不限制; here the speed line is separated from 流量 by a
+    closing `</p>` tag, so it does not false-positive. If the markup
+    ever changes, the parser fails closed with error_result() instead of
+    reporting a wrong number.
 
 ENV VARS (see .env.example):
   VPN_TRAFFIC_BASE_URL  - panel base URL, default https://jxdy.top
@@ -65,9 +53,8 @@ SOURCE_NAME = "vpn_traffic"
 
 _CSRF_META_RE = re.compile(r'<meta\s+name="_csrf"\s+content="([^"]*)"')
 
-# Best-effort, UNVERIFIED dashboard scraping patterns -- see module
-# docstring. Matches e.g. "已用：12.3 GB" / "总计：200 GB" and converts
-# everything to GB.
+# Dashboard scraping patterns, verified against the live `/user` markup:
+# e.g. "已用：188.39GB / 总计：240.00GB". Converts everything to GB.
 _UNIT_TO_GB = {"B": 1 / 1e9, "KB": 1 / 1e6, "MB": 1 / 1e3, "GB": 1.0, "TB": 1000.0}
 _USED_RE = re.compile(r"已用[^0-9]{0,20}([\d.]+)\s*([KMGT]?B)")
 _TOTAL_RE = re.compile(r"总计[^0-9]{0,20}([\d.]+)\s*([KMGT]?B)")

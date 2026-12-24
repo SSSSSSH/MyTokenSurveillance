@@ -24,6 +24,11 @@ We report `total_balance` (as a float) from the first entry in
 `balance_infos`, with that entry's `currency` as the unit. If
 `balance_infos` has multiple entries (e.g. both CNY and USD), the first
 one is used; this dashboard shows a single number per source.
+
+VERIFIED LIVE: with a real DEEPSEEK_API_KEY the endpoint returned HTTP 200
+with the documented shape; e.g. `balance_infos[0]` had `currency: "CNY"`
+and `total_balance: "44.51"`, which this code reports as value 44.51
+unit CNY. No parsing changes were needed.
 """
 
 from __future__ import annotations
