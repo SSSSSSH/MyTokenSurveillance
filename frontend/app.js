@@ -1,70 +1,405 @@
 /**
- * MyTokenSurveillance frontend.
+ * MyTokenSurveillance 前端仪表盘。
  *
- * Polls GET /api/status on an interval and renders one card per source.
- * A card is highlighted:
- *   - "status-error" when the backend reports status !== "ok" for that
- *     source (collector failed / no data yet from a bad source).
- *   - "status-low"   when status === "ok" but value is below the
- *     configured LOW_BALANCE_THRESHOLDS entry for that source.
- *   - "status-pending" when the source hasn't appeared in /api/status
- *     at all yet (e.g. the very first moment after a cold start, before
- *     the initial poll completes).
+ * 轮询 GET /api/status（只读后端内存缓存，不会触发任何第三方采集），
+ * 为每个数据源渲染一张半圆仪表盘卡片：
+ *   - "status-ok"      采集正常且余额高于阈值：剩余部分绿色，已用部分灰色。
+ *   - "status-low"     status === "ok" 但 value 低于 LOW_BALANCE_THRESHOLDS
+ *                      中该数据源的阈值：剩余部分琥珀色。
+ *   - "status-error"   后端报告 status !== "ok"（采集失败）：卡片标红。
+ *   - "status-pending" 该数据源尚未出现在 /api/status 中（冷启动首次采集
+ *                      完成前）：灰色占位。
  *
- * No build step: this is plain vanilla JS/CSS, served as a static file.
+ * 自动刷新：前端每 30 秒重读 /api/status（瞬时命中后端缓存，安全，不会
+ * 触发 TuziAPI 滑块验证码限流或拉起 Codex / Antigravity CLI 进程）。
+ * 真正的采集频率由后端 POLL_INTERVAL_MINUTES（默认 5 分钟）控制，
+ * 不要为了 30 秒刷新去调小后端采集间隔。
+ *
+ * 无构建步骤、无第三方前端库：纯 vanilla JS/CSS + 手写 SVG 半圆仪表。
  */
 
 (() => {
   "use strict";
 
-  // Display order + friendly labels for the 6 sources. Must match the
-  // `source` field each collector returns (backend/collectors/*.py).
+  // 显示顺序 + 文案。key 必须与后端 collectors 返回的 source 字段一致。
+  // toggleLabel 是右上角显隐开关上的文字（按需求用简短名称）。
   const SOURCE_ORDER = [
-    { key: "codex", label: "Codex" },
-    { key: "deepseek", label: "DeepSeek" },
-    { key: "tuziapi", label: "TuziAPI" },
-    { key: "antigravity", label: "Antigravity" },
-    { key: "github_copilot", label: "GitHub Copilot" },
-    { key: "vpn_traffic", label: "VPN Traffic (jxdy.top)" },
+    { key: "codex", label: "Codex", toggleLabel: "Codex" },
+    { key: "deepseek", label: "DeepSeek", toggleLabel: "DeepSeek" },
+    { key: "tuziapi", label: "TuziAPI", toggleLabel: "TuziAPI" },
+    { key: "antigravity", label: "Antigravity", toggleLabel: "Antigravity" },
+    { key: "github_copilot", label: "GitHub Copilot", toggleLabel: "GitHub Copilot" },
+    { key: "vpn_traffic", label: "VPN 流量 (jxdy.top)", toggleLabel: "VPN" },
   ];
 
-  // --- Configurable low-balance thresholds ---------------------------
-  // Edit these per source to control when a card is flagged as "low".
-  // A source with no entry here is never flagged for being low (only
-  // for an error status). Units must match what each collector reports.
+  // --- 可配置的低余额阈值 ---------------------------------------------
+  // 每个数据源低于此值时卡片标记为 "偏低"（琥珀色）。未配置的数据源
+  // 永不会因余额低被标记（仅采集失败时标红）。单位需与采集器一致。
   const LOW_BALANCE_THRESHOLDS = {
-    codex: 5, // % remaining (from `codex` /status panel via PTY)
-    deepseek: 5, // USD
-    tuziapi: 10, // USD
-    antigravity: 20, // % remaining (from `agy` /usage panel)
-    github_copilot: 25, // requests remaining
-    vpn_traffic: 10, // GB remaining
+    codex: 5, // 剩余百分比（codex CLI /status 面板）
+    deepseek: 5, // CNY/USD
+    tuziapi: 10, // CNY
+    antigravity: 20, // 剩余百分比（agy CLI /usage 面板）
+    github_copilot: 25, // requests
+    vpn_traffic: 10, // GB
   };
 
-  // How often to poll /api/status, in milliseconds.
-  const POLL_INTERVAL_MS = 10_000;
+  // --- 余额型数据源的仪表参考额度 --------------------------------------
+  // DeepSeek / TuziAPI 的原始响应只给当前余额、没有总额，半圆仪表需要
+  // 一个“满额”基准才能画出剩余比例。这里配置参考额度（单位与采集器
+  // 返回的 unit 一致），只影响仪表弧线占比，不影响卡片中央显示的真实
+  // 余额，也不影响低余额告警。按自己的月度预算改这两个数字即可。
+  const GAUGE_REFERENCE_CAPACITY = {
+    deepseek: 100, // CNY/USD
+    tuziapi: 100, // CNY
+  };
 
-  const grid = document.getElementById("card-grid");
-  const globalUpdatedEl = document.getElementById("global-updated");
-  const refreshLabelEl = document.getElementById("refresh-interval-label");
+  // 前端读取 /api/status 的间隔：30 秒，只读后端缓存，安全。
+  const POLL_INTERVAL_MS = 30_000;
+  // 后端采集间隔（信息展示用，实际由 .env 的 POLL_INTERVAL_MINUTES 控制，默认 5 分钟）。
+  const BACKEND_POLL_MINUTES = 5;
+  // localStorage 中保存右上角显隐开关状态的 key。
+  const STORAGE_KEY = "mts.sourceVisibility.v1";
 
-  refreshLabelEl.textContent = `${Math.round(POLL_INTERVAL_MS / 1000)}s`;
+  // 半圆仪表几何：viewBox 240x136，圆心 (120,122)，半径 96，左端点到右端点。
+  // pathLength="100" 把整条弧线归一化为 100，剩余百分比直接映射为 dasharray/dashoffset。
+  const GAUGE_PATH = "M 24 122 A 96 96 0 0 1 216 122";
+  const SVG_NS = "http://www.w3.org/2000/svg";
 
-  function formatValue(value, unit) {
-    if (value === null || value === undefined) return "--";
-    const rounded = Number.isInteger(value) ? value : Math.round(value * 100) / 100;
-    return `${rounded}<span class="unit">${unit || ""}</span>`;
+  const STATE_LABELS = {
+    "status-ok": "正常",
+    "status-low": "偏低",
+    "status-error": "异常",
+    "status-pending": "等待中",
+  };
+
+  const MONTH_INDEX = {
+    jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+    jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11,
+  };
+
+  const state = {
+    visibility: {}, // key -> boolean（是否显示该卡片）
+    cards: new Map(), // key -> card handle
+    inFlight: null, // 正在进行的 /api/status 请求 Promise
+    lastFetchAt: 0, // 上次成功读取 /api/status 的时间戳（ms）
+  };
+
+  // --- 小工具 -----------------------------------------------------------
+
+  function pad2(n) {
+    return String(n).padStart(2, "0");
+  }
+
+  function clampPercent(n) {
+    if (typeof n !== "number" || !Number.isFinite(n)) return 0;
+    return Math.max(0, Math.min(100, n));
+  }
+
+  function formatNumber(value) {
+    if (typeof value !== "number" || !Number.isFinite(value)) return "--";
+    if (Number.isInteger(value)) return String(value);
+    const rounded = Math.round(value * 100) / 100;
+    return String(rounded);
+  }
+
+  function parseDate(value) {
+    if (!value) return null;
+    const d = new Date(value);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  // 把 "2027-01-01" 这类纯日期按本地时区解析，避免 UTC 偏移导致跨天。
+  function parseDateOnlyLocal(value) {
+    if (typeof value !== "string") return null;
+    const m = value.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (!m) return null;
+    const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+
+  function formatDateOnly(date, now = new Date()) {
+    const yearPart = date.getFullYear() === now.getFullYear() ? "" : `${date.getFullYear()}年`;
+    return `${yearPart}${date.getMonth() + 1}月${date.getDate()}日`;
+  }
+
+  function formatDateTime(date, { seconds = false, now = new Date() } = {}) {
+    const datePart = formatDateOnly(date, now);
+    const timePart = `${pad2(date.getHours())}:${pad2(date.getMinutes())}${seconds ? `:${pad2(date.getSeconds())}` : ""}`;
+    return `${datePart} ${timePart}`;
+  }
+
+  function formatClock(date) {
+    return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
   }
 
   function formatTimestamp(iso) {
-    if (!iso) return "never";
-    try {
-      const d = new Date(iso);
-      return d.toLocaleString();
-    } catch (_) {
-      return iso;
+    if (!iso) return "未知时间";
+    const d = parseDate(iso);
+    return d ? formatDateTime(d, { seconds: true }) : String(iso);
+  }
+
+  function formatRelativeFuture(target, now = new Date()) {
+    const diffMs = target.getTime() - now.getTime();
+    if (!Number.isFinite(diffMs)) return "";
+    if (diffMs <= 0) return "已到时间";
+    const totalMinutes = Math.floor(diffMs / 60000);
+    if (totalMinutes < 1) return "不到 1 分钟后";
+    if (totalMinutes < 60) return `${totalMinutes} 分钟后`;
+    const totalHours = Math.floor(totalMinutes / 60);
+    if (totalHours < 24) {
+      const mins = totalMinutes % 60;
+      return mins ? `${totalHours} 小时 ${mins} 分钟后` : `${totalHours} 小时后`;
+    }
+    const days = Math.floor(totalHours / 24);
+    const hours = totalHours % 24;
+    return hours ? `${days} 天 ${hours} 小时后` : `${days} 天后`;
+  }
+
+  // --- 重置 / 刷新时间解析 ----------------------------------------------
+
+  // Codex CLI 的 resets 文本形如 "16:42 on 13 Jan"（也可能带年份）。
+  function parseCodexResets(text, now) {
+    if (typeof text !== "string") return null;
+    const cleaned = text.trim();
+    let day, monthStr, hour, minute, yearStr;
+
+    // 时间在前："16:42 on 13 Jan" / "16:42 13 Jan 2027"
+    let m = cleaned.match(/^(\d{1,2}):(\d{2})\s*(?:on\s*)?(\d{1,2})\s+([A-Za-z]{3,})(?:\s+(\d{4}))?$/i);
+    if (m) {
+      [, hour, minute, day, monthStr, yearStr] = m;
+    } else {
+      // 日期在前："13 Jan 16:42"
+      m = cleaned.match(/^(\d{1,2})\s+([A-Za-z]{3,})\s+(\d{1,2}):(\d{2})(?:\s+(\d{4}))?$/i);
+      if (!m) return null;
+      [, day, monthStr, hour, minute, yearStr] = m;
+    }
+
+    const month = MONTH_INDEX[monthStr.slice(0, 3).toLowerCase()];
+    const d = Number(day);
+    const hh = Number(hour);
+    const mm = Number(minute);
+    if (month === undefined || !(d >= 1 && d <= 31) || hh > 23 || mm > 59) return null;
+
+    let year = yearStr ? Number(yearStr) : now.getFullYear();
+    let candidate = new Date(year, month, d, hh, mm, 0, 0);
+    if (Number.isNaN(candidate.getTime())) return null;
+    // 文本只有“日 月”没有年份：若候选时间已经过去（超过 36 小时容差，
+    // 兼容缓存快照略旧的情况），说明是明年的重置时间，年份 +1。
+    if (!yearStr && candidate.getTime() < now.getTime() - 36 * 3600 * 1000) {
+      candidate = new Date(year + 1, month, d, hh, mm, 0, 0);
+    }
+    return candidate;
+  }
+
+  // 解析 "5d 22h 39m" 这类刷新倒计时为毫秒。
+  function parseDurationMs(text) {
+    if (typeof text !== "string") return null;
+    const re = /(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b/gi;
+    let total = 0;
+    let found = false;
+    let m;
+    while ((m = re.exec(text)) !== null) {
+      const value = parseFloat(m[1]);
+      const unit = m[2].toLowerCase();
+      let factor = 0;
+      if (unit.startsWith("d")) factor = 86400000;
+      else if (unit.startsWith("h")) factor = 3600000;
+      else if (unit.startsWith("m")) factor = 60000;
+      else if (unit.startsWith("s")) factor = 1000;
+      if (factor) {
+        total += value * factor;
+        found = true;
+      }
+    }
+    return found ? total : null;
+  }
+
+  /**
+   * 从 snapshot.raw 中提取各数据源的重置/刷新时间。
+   * 返回 { date: Date|null, dateOnly: boolean, rawText: string|null }。
+   */
+  function getResetInfo(sourceDef, snapshot, now) {
+    const empty = { date: null, dateOnly: false, rawText: null };
+    if (!snapshot || snapshot.status !== "ok") return empty;
+    const raw = snapshot.raw && typeof snapshot.raw === "object" ? snapshot.raw : {};
+    const updated = parseDate(snapshot.updated_at);
+
+    switch (sourceDef.key) {
+      case "codex": {
+        const limits = Array.isArray(raw.limits)
+          ? raw.limits.filter((l) => l && typeof l === "object")
+          : [];
+        if (!limits.length) return empty;
+        // 选择与卡片数值对应的最受限窗口（value 是各窗口中的最低剩余百分比）。
+        const matching =
+          limits.find(
+            (l) => typeof l.percent_left === "number" && Math.abs(l.percent_left - snapshot.value) < 1e-9
+          ) || limits[0];
+        if (typeof matching.resets !== "string" || !matching.resets.trim()) return empty;
+        const rawText = matching.resets.trim();
+        return { date: parseCodexResets(rawText, now), dateOnly: false, rawText };
+      }
+      case "antigravity": {
+        if (typeof raw.refreshes_in !== "string" || !raw.refreshes_in.trim()) return empty;
+        const rawText = raw.refreshes_in.trim();
+        const durationMs = parseDurationMs(rawText);
+        const date = durationMs !== null && updated ? new Date(updated.getTime() + durationMs) : null;
+        return { date, dateOnly: false, rawText };
+      }
+      case "github_copilot": {
+        const rawDate =
+          typeof raw.quota_reset_date === "string" && raw.quota_reset_date.trim()
+            ? raw.quota_reset_date.trim()
+            : typeof raw.quota_reset_date_utc === "string" && raw.quota_reset_date_utc.trim()
+              ? raw.quota_reset_date_utc.trim()
+              : null;
+        if (!rawDate) return empty;
+        let date = parseDateOnlyLocal(rawDate);
+        if (!date) date = parseDate(rawDate);
+        if (date && date.getFullYear() < 2000) date = null; // 0001-01-01 之类的占位值
+        if (!date) return { date: null, dateOnly: true, rawText: rawDate };
+        // 只有日期没有时刻的配额重置按日期展示。
+        return { date, dateOnly: true, rawText: rawDate };
+      }
+      default:
+        // DeepSeek / TuziAPI / VPN 的原始响应没有重置时间，回退到 updated_at。
+        return empty;
     }
   }
+
+  function describeResetLine(sourceDef, snapshot, now, info) {
+    if (!snapshot) return "等待首次采集…";
+    if (info.date) {
+      const when = info.dateOnly ? formatDateOnly(info.date, now) : formatDateTime(info.date, { now });
+      return `重置：${when} · ${formatRelativeFuture(info.date, now)}`;
+    }
+    if (info.rawText) return `重置：${info.rawText}`;
+    return `更新于：${formatTimestamp(snapshot.updated_at)}`;
+  }
+
+  function describeUpdatedLine(snapshot) {
+    if (!snapshot || !snapshot.updated_at) return "";
+    return `数据时间：${formatTimestamp(snapshot.updated_at)}`;
+  }
+
+  // --- 仪表比例 / 说明文案 ----------------------------------------------
+
+  /**
+   * 计算半圆仪表要填充的剩余百分比（0-100），并给出一行小字说明。
+   * 百分比型数据源直接用 value；VPN 用 remaining/total；
+   * GitHub Copilot 用 remaining/entitlement（或 percent_remaining）；
+   * 余额型数据源（DeepSeek / TuziAPI）用余额 / GAUGE_REFERENCE_CAPACITY 换算。
+   */
+  function computeGauge(sourceDef, snapshot) {
+    const result = {
+      percent: 0,
+      usedPercent: 100,
+      note: "",
+      tooltip: "",
+      hasData: false,
+    };
+    if (
+      !snapshot ||
+      snapshot.status !== "ok" ||
+      typeof snapshot.value !== "number" ||
+      !Number.isFinite(snapshot.value)
+    ) {
+      if (snapshot && snapshot.status === "error") {
+        result.note = "采集失败，暂无可用数据";
+        result.tooltip = "采集失败，暂无可用数据";
+      } else {
+        result.tooltip = "等待首次采集…";
+      }
+      return result;
+    }
+
+    const value = snapshot.value;
+    const unit = typeof snapshot.unit === "string" ? snapshot.unit.trim() : "";
+    const raw = snapshot.raw && typeof snapshot.raw === "object" ? snapshot.raw : {};
+    const valueText = `${formatNumber(value)}${unit === "%" ? "%" : unit ? ` ${unit}` : ""}`;
+    let percent = 0;
+    let note = "";
+    let tooltip = "";
+
+    if (unit === "%") {
+      percent = value;
+      const pct = clampPercent(percent);
+      note = `已用 ${formatNumber(clampPercent(100 - percent))}%`;
+      tooltip = `剩余 ${valueText}，已用 ${formatNumber(clampPercent(100 - percent))}%`;
+      result.hasData = true;
+      result.percent = pct;
+      result.usedPercent = 100 - pct;
+      result.note = note;
+      result.tooltip = tooltip;
+      return result;
+    }
+
+    if (sourceDef.key === "vpn_traffic") {
+      const total = typeof raw.total_gb === "number" && raw.total_gb > 0 ? raw.total_gb : null;
+      const used = typeof raw.used_gb === "number" && Number.isFinite(raw.used_gb) ? raw.used_gb : null;
+      if (total !== null) {
+        percent = (value / total) * 100;
+        if (used !== null) {
+          note = `已用 ${formatNumber(used)} / ${formatNumber(total)} GB`;
+          tooltip = `剩余 ${formatNumber(value)} GB，已用 ${formatNumber(used)} GB / 总计 ${formatNumber(total)} GB`;
+        } else {
+          note = `总计 ${formatNumber(total)} GB`;
+          tooltip = `剩余 ${formatNumber(value)} GB / 总计 ${formatNumber(total)} GB`;
+        }
+      } else {
+        percent = 0;
+        note = `剩余 ${valueText}`;
+        tooltip = `剩余 ${valueText}（原始响应缺少总计流量，无法换算比例）`;
+      }
+    } else if (sourceDef.key === "github_copilot") {
+      const quota =
+        raw.quota_snapshots && typeof raw.quota_snapshots === "object"
+          ? raw.quota_snapshots.premium_interactions
+          : null;
+      if (quota && quota.unlimited === true) {
+        percent = 100;
+        note = "当前套餐额度不限";
+        tooltip = "额度不限";
+      } else if (quota && typeof quota.entitlement === "number" && quota.entitlement > 0) {
+        const entitlement = quota.entitlement;
+        const remaining = typeof quota.remaining === "number" ? quota.remaining : value;
+        percent = (remaining / entitlement) * 100;
+        note = `已用 ${formatNumber(Math.max(0, entitlement - remaining))} / ${formatNumber(entitlement)} requests`;
+        tooltip = `剩余 ${formatNumber(remaining)} / ${formatNumber(entitlement)} requests（${formatNumber(clampPercent(percent))}%）`;
+      } else if (unit === "requests") {
+        percent = 0;
+        note = "当前套餐未含可用 premium requests 额度";
+        tooltip = `剩余 ${formatNumber(value)} requests，当前套餐可用额度为 0`;
+      } else {
+        percent = 0;
+        note = `剩余 ${valueText}`;
+        tooltip = `剩余 ${valueText}`;
+      }
+    } else {
+      // 余额型数据源：按参考额度换算剩余比例。
+      const capacity = GAUGE_REFERENCE_CAPACITY[sourceDef.key];
+      if (typeof capacity === "number" && capacity > 0) {
+        percent = (value / capacity) * 100;
+        note = `参考额度 ${formatNumber(capacity)} ${unit} · 剩余 ${formatNumber(percent)}%`.trim();
+        tooltip = `参考额度 ${formatNumber(capacity)}${unit ? ` ${unit}` : ""}：剩余 ${formatNumber(value)}${unit ? ` ${unit}` : ""}（占参考额度 ${formatNumber(percent)}%）`;
+      } else {
+        percent = 0;
+        note = "";
+        tooltip = `剩余 ${valueText}`;
+      }
+    }
+
+    const pct = clampPercent(percent);
+    result.hasData = true;
+    result.percent = pct;
+    result.usedPercent = 100 - pct;
+    result.note = note;
+    result.tooltip = tooltip;
+    return result;
+  }
+
+  // --- 卡片状态 ----------------------------------------------------------
 
   function cardStateClass(snapshot) {
     if (!snapshot) return "status-pending";
@@ -76,65 +411,357 @@
     return "status-ok";
   }
 
-  function renderCard(sourceDef, snapshot) {
-    const stateClass = cardStateClass(snapshot);
-    const card = document.createElement("div");
-    card.className = `card ${stateClass}`;
-    card.id = `card-${sourceDef.key}`;
+  // --- 显隐开关（localStorage 持久化） -----------------------------------
 
-    const value = snapshot ? snapshot.value : null;
-    const unit = snapshot ? snapshot.unit : "";
-    const updatedAt = snapshot ? snapshot.updated_at : null;
-    const errorMsg = snapshot && snapshot.status !== "ok" ? snapshot.error : null;
-
-    card.innerHTML = `
-      <div class="card-top">
-        <span class="card-source">${sourceDef.label}</span>
-        <span class="status-dot" title="${stateClass.replace("status-", "")}"></span>
-      </div>
-      <div class="card-value">${formatValue(value, unit)}</div>
-      <div class="card-updated">Updated: ${formatTimestamp(updatedAt)}</div>
-      ${errorMsg ? `<div class="card-error-message">${escapeHtml(errorMsg)}</div>` : ""}
-    `;
-    return card;
+  function loadVisibility() {
+    const visibility = {};
+    for (const def of SOURCE_ORDER) visibility[def.key] = true;
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return visibility;
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return visibility;
+      for (const def of SOURCE_ORDER) {
+        if (typeof parsed[def.key] === "boolean") visibility[def.key] = parsed[def.key];
+      }
+    } catch (err) {
+      console.warn("读取显示偏好失败，使用默认全部显示：", err);
+    }
+    return visibility;
   }
 
-  function escapeHtml(str) {
-    const div = document.createElement("div");
-    div.textContent = str;
-    return div.innerHTML;
+  function saveVisibility() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state.visibility));
+    } catch (err) {
+      console.warn("保存显示偏好失败（本次会话内仍生效）：", err);
+    }
+  }
+
+  function buildToggles() {
+    const container = document.getElementById("source-toggles");
+    for (const def of SOURCE_ORDER) {
+      const label = document.createElement("label");
+      label.className = "source-toggle";
+      label.dataset.source = def.key;
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.id = `toggle-${def.key}`;
+      checkbox.checked = state.visibility[def.key] !== false;
+      checkbox.addEventListener("change", () => {
+        state.visibility[def.key] = checkbox.checked;
+        saveVisibility();
+        applyVisibility();
+      });
+
+      const text = document.createElement("span");
+      text.textContent = def.toggleLabel;
+
+      label.append(checkbox, text);
+      container.append(label);
+    }
+  }
+
+  function applyVisibility() {
+    let visibleCount = 0;
+    for (const def of SOURCE_ORDER) {
+      const visible = state.visibility[def.key] !== false;
+      if (visible) visibleCount += 1;
+
+      const card = state.cards.get(def.key);
+      if (card) card.el.classList.toggle("is-hidden", !visible);
+
+      const checkbox = document.getElementById(`toggle-${def.key}`);
+      if (checkbox) {
+        checkbox.checked = visible;
+        const label = checkbox.closest(".source-toggle");
+        if (label) label.classList.toggle("is-active", visible);
+      }
+    }
+    const emptyState = document.getElementById("empty-state");
+    if (emptyState) emptyState.hidden = visibleCount > 0;
+  }
+
+  // --- 卡片构建与更新 ----------------------------------------------------
+
+  function createCard(sourceDef) {
+    const article = document.createElement("article");
+    article.className = "card status-pending";
+    article.id = `card-${sourceDef.key}`;
+    article.dataset.source = sourceDef.key;
+
+    const top = document.createElement("div");
+    top.className = "card-top";
+
+    const sourceName = document.createElement("span");
+    sourceName.className = "card-source";
+    sourceName.textContent = sourceDef.label;
+
+    const badge = document.createElement("span");
+    badge.className = "status-badge";
+    const dot = document.createElement("span");
+    dot.className = "status-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const badgeText = document.createElement("span");
+    badgeText.className = "status-text";
+    badgeText.textContent = STATE_LABELS["status-pending"];
+    badge.append(dot, badgeText);
+
+    top.append(sourceName, badge);
+
+    const gaugeWrap = document.createElement("div");
+    gaugeWrap.className = "gauge-wrap";
+
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("class", "gauge-svg");
+    svg.setAttribute("viewBox", "0 0 240 136");
+    svg.setAttribute("role", "img");
+    svg.setAttribute("aria-label", `${sourceDef.label} 额度仪表盘`);
+
+    const track = document.createElementNS(SVG_NS, "path");
+    track.setAttribute("class", "gauge-track");
+    track.setAttribute("d", GAUGE_PATH);
+    track.setAttribute("pathLength", "100");
+
+    const fill = document.createElementNS(SVG_NS, "path");
+    fill.setAttribute("class", "gauge-fill");
+    fill.setAttribute("d", GAUGE_PATH);
+    fill.setAttribute("pathLength", "100");
+    fill.setAttribute("stroke-dasharray", "100");
+    fill.setAttribute("stroke-dashoffset", "100");
+    fill.style.opacity = "0";
+
+    svg.append(track, fill);
+
+    const center = document.createElement("div");
+    center.className = "gauge-center";
+    const valueEl = document.createElement("span");
+    valueEl.className = "gauge-value";
+    valueEl.textContent = "--";
+    const unitEl = document.createElement("span");
+    unitEl.className = "gauge-unit";
+    unitEl.hidden = true;
+    center.append(valueEl, unitEl);
+
+    gaugeWrap.append(svg, center);
+
+    const meta = document.createElement("div");
+    meta.className = "card-meta";
+    const resetLine = document.createElement("div");
+    resetLine.className = "card-reset";
+    resetLine.textContent = "等待首次采集…";
+    const updatedLine = document.createElement("div");
+    updatedLine.className = "card-updated";
+    updatedLine.hidden = true;
+    const noteLine = document.createElement("div");
+    noteLine.className = "card-note";
+    noteLine.hidden = true;
+    meta.append(resetLine, updatedLine, noteLine);
+
+    const errorLine = document.createElement("div");
+    errorLine.className = "card-error";
+    errorLine.hidden = true;
+
+    article.append(top, gaugeWrap, meta, errorLine);
+
+    return {
+      def: sourceDef,
+      el: article,
+      badge,
+      badgeText,
+      gaugeWrap,
+      svg,
+      fill,
+      valueEl,
+      unitEl,
+      resetLine,
+      updatedLine,
+      noteLine,
+      errorLine,
+    };
+  }
+
+  function updateCard(card, snapshot, now) {
+    const def = card.def;
+    const stateClass = cardStateClass(snapshot);
+    card.el.className = `card ${stateClass}`;
+    card.el.classList.toggle("is-hidden", state.visibility[def.key] === false);
+
+    // 状态徽标
+    card.badgeText.textContent = STATE_LABELS[stateClass] || "";
+    const unitRaw = snapshot && typeof snapshot.unit === "string" ? snapshot.unit.trim() : "";
+    if (stateClass === "status-low") {
+      const threshold = LOW_BALANCE_THRESHOLDS[def.key];
+      card.badge.title = `低于低余额阈值 ${threshold}${unitRaw === "%" ? "%" : unitRaw ? ` ${unitRaw}` : ""}`;
+    } else if (stateClass === "status-error") {
+      card.badge.title = "采集失败";
+    } else if (stateClass === "status-pending") {
+      card.badge.title = "等待首次采集";
+    } else {
+      card.badge.title = "采集正常";
+    }
+
+    // 中央数值 + 单位
+    const hasValue =
+      !!snapshot &&
+      snapshot.status === "ok" &&
+      typeof snapshot.value === "number" &&
+      Number.isFinite(snapshot.value);
+    if (hasValue) {
+      card.valueEl.textContent = formatNumber(snapshot.value);
+      card.unitEl.textContent = unitRaw;
+      card.unitEl.className = `gauge-unit${unitRaw === "%" ? " unit-percent" : ""}`;
+      card.unitEl.hidden = !unitRaw;
+    } else {
+      card.valueEl.textContent = "--";
+      card.unitEl.textContent = "";
+      card.unitEl.className = "gauge-unit";
+      card.unitEl.hidden = true;
+    }
+
+    // 半圆仪表弧线
+    const gauge = computeGauge(def, snapshot);
+    card.fill.style.strokeDashoffset = String(100 - gauge.percent);
+    card.fill.style.opacity = gauge.percent > 0.05 ? "1" : "0";
+    card.gaugeWrap.title = gauge.tooltip;
+    const srText = hasValue
+      ? `${formatNumber(snapshot.value)}${unitRaw === "%" ? "%" : unitRaw ? ` ${unitRaw}` : ""}`
+      : "暂无数据";
+    card.svg.setAttribute(
+      "aria-label",
+      `${def.label} 额度仪表盘：剩余 ${srText}，已用 ${formatNumber(gauge.usedPercent)}%。${gauge.tooltip}`
+    );
+
+    // 重置 / 刷新时间 + 数据时间 + 说明
+    const info = getResetInfo(def, snapshot, now);
+    card.resetLine.textContent = describeResetLine(def, snapshot, now, info);
+    const hasReset = Boolean(info.date || info.rawText);
+    card.updatedLine.hidden = !hasReset;
+    card.updatedLine.textContent = hasReset ? describeUpdatedLine(snapshot) : "";
+    card.noteLine.hidden = !gauge.note;
+    card.noteLine.textContent = gauge.note || "";
+
+    // 错误信息
+    if (snapshot && snapshot.status !== "ok" && snapshot.error) {
+      const errText = String(snapshot.error);
+      card.errorLine.hidden = false;
+      card.errorLine.textContent = errText;
+      card.errorLine.title = errText;
+    } else {
+      card.errorLine.hidden = true;
+      card.errorLine.textContent = "";
+      card.errorLine.removeAttribute("title");
+    }
+  }
+
+  function buildCards() {
+    const grid = document.getElementById("card-grid");
+    for (const def of SOURCE_ORDER) {
+      const card = createCard(def);
+      state.cards.set(def.key, card);
+      grid.append(card.el);
+    }
   }
 
   function render(statusMap) {
-    grid.innerHTML = "";
-    let latestTimestamp = null;
+    const now = new Date();
+    for (const def of SOURCE_ORDER) {
+      const snapshot = statusMap && typeof statusMap === "object" ? statusMap[def.key] : null;
+      const card = state.cards.get(def.key);
+      if (card) updateCard(card, snapshot || null, now);
+    }
+    applyVisibility();
+  }
 
-    for (const sourceDef of SOURCE_ORDER) {
-      const snapshot = statusMap ? statusMap[sourceDef.key] : null;
-      grid.appendChild(renderCard(sourceDef, snapshot));
-      if (snapshot && snapshot.updated_at) {
-        if (!latestTimestamp || snapshot.updated_at > latestTimestamp) {
-          latestTimestamp = snapshot.updated_at;
-        }
+  // --- 拉取 /api/status 与手动刷新 ---------------------------------------
+
+  const refreshBtn = document.getElementById("refresh-btn");
+  const refreshLabel = refreshBtn.querySelector(".refresh-label");
+  const globalUpdatedEl = document.getElementById("global-updated");
+  const fetchErrorEl = document.getElementById("fetch-error");
+  const pollIndicator = document.getElementById("poll-indicator");
+  const refreshIntervalLabel = document.getElementById("refresh-interval-label");
+  const backendPollLabel = document.getElementById("backend-poll-label");
+
+  function setBusy(busy) {
+    refreshBtn.disabled = busy;
+    refreshBtn.classList.toggle("is-busy", busy);
+    refreshLabel.textContent = busy ? "刷新中…" : "手动刷新";
+    pollIndicator.classList.toggle("is-fetching", busy);
+  }
+
+  async function fetchStatus() {
+    const resp = await fetch("/api/status", { cache: "no-store" });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("响应不是预期的 JSON 对象");
+    }
+    return data;
+  }
+
+  function poll() {
+    if (state.inFlight) return state.inFlight;
+    state.inFlight = (async () => {
+      setBusy(true);
+      try {
+        const data = await fetchStatus();
+        render(data);
+        const now = new Date();
+        state.lastFetchAt = now.getTime();
+        globalUpdatedEl.textContent = `上次刷新：${formatClock(now)}`;
+        globalUpdatedEl.title = `页面于 ${now.toLocaleString()} 重新读取 /api/status（后端缓存，不触发第三方采集）`;
+        fetchErrorEl.hidden = true;
+        fetchErrorEl.textContent = "";
+        pollIndicator.classList.remove("has-error");
+        pollIndicator.title = `每 ${Math.round(POLL_INTERVAL_MS / 1000)} 秒读取一次后端缓存 /api/status`;
+        return true;
+      } catch (err) {
+        console.error("读取 /api/status 失败：", err);
+        pollIndicator.classList.add("has-error");
+        pollIndicator.title = "读取 /api/status 失败，保留上次成功的数据";
+        fetchErrorEl.hidden = false;
+        fetchErrorEl.textContent = `读取 /api/status 失败（${err && err.message ? err.message : err}），已保留上次成功的数据；${Math.round(POLL_INTERVAL_MS / 1000)} 秒后自动重试，也可点击“手动刷新”立即重试。`;
+        return false;
+      } finally {
+        setBusy(false);
+        state.inFlight = null;
       }
-    }
-
-    globalUpdatedEl.textContent = `Last refreshed: ${formatTimestamp(latestTimestamp) || "--"}`;
+    })();
+    return state.inFlight;
   }
 
-  async function poll() {
-    try {
-      const resp = await fetch("/api/status", { cache: "no-store" });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = await resp.json();
-      render(data);
-    } catch (err) {
-      console.error("Failed to fetch /api/status:", err);
-      // Keep showing the last good render rather than wiping the grid.
-    }
+  function init() {
+    state.visibility = loadVisibility();
+    refreshIntervalLabel.textContent = `${Math.round(POLL_INTERVAL_MS / 1000)} 秒`;
+    backendPollLabel.textContent = `${BACKEND_POLL_MINUTES} 分钟`;
+
+    buildToggles();
+    buildCards();
+    applyVisibility();
+    render(null); // 初始占位：全部卡片“等待中”
+
+    refreshBtn.addEventListener("click", () => {
+      poll();
+    });
+
+    // 首次立即读取后端缓存。
+    poll();
+
+    // 前端自动刷新：每 30 秒重读 /api/status（只读后端缓存，安全）。
+    setInterval(() => {
+      if (document.hidden) return; // 后台标签页不轮询
+      poll();
+    }, POLL_INTERVAL_MS);
+
+    // 切回前台时，如果已经超过一个刷新间隔，立即补读一次。
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && Date.now() - state.lastFetchAt >= POLL_INTERVAL_MS) {
+        poll();
+      }
+    });
   }
 
-  render(null); // initial placeholder render (all cards "pending")
-  poll();
-  setInterval(poll, POLL_INTERVAL_MS);
+  init();
 })();

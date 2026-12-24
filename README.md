@@ -32,9 +32,12 @@ backend/
     github_copilot.py    real (via `gh api /copilot_internal/user`; needs `gh auth login`)
     vpn_traffic.py       stub
 frontend/
-  index.html          6-card grid page
-  style.css           dark-theme card styling incl. error/low-balance highlight states
-  app.js              polls /api/status, renders cards, flags error/low-balance
+  index.html          Chinese dashboard shell: header controls (manual refresh +
+                      per-source show/hide toggles), responsive gauge-card grid
+  style.css           dark theme, hand-rolled SVG half-donut gauges, error/low
+                      highlight states, responsive layout
+  app.js              30s frontend poll of /api/status, SVG gauge rendering,
+                      reset-time parsing, localStorage visibility toggles
 data/                  created at runtime; holds snapshot_cache.json (gitignored)
 .env.example           env vars every collector will need
 .env                    your local copy (gitignored, created automatically by start scripts)
@@ -58,11 +61,66 @@ start.ps1 / start.bat   Windows start scripts (venv + pip install + uvicorn)
    file + rename).
 4. `GET /api/status` just returns the current in-memory cache as JSON --
    it never calls a provider API directly, so it is always instant.
-5. The frontend (`frontend/app.js`) polls `/api/status` every 10 seconds
-   and re-renders the 6 cards. A card is highlighted red if its `status`
-   is `"error"`, or amber if `status` is `"ok"` but its `value` is below
+5. The frontend (`frontend/app.js`) polls `/api/status` every 30 seconds
+   and re-renders the 6 gauge cards in place (see "Dashboard UI & refresh
+   behavior" below). A card is highlighted red if its `status` is
+   `"error"`, or amber if `status` is `"ok"` but its `value` is below
    that source's threshold in the `LOW_BALANCE_THRESHOLDS` object at the
    top of `app.js` (edit that object to tune thresholds per source).
+
+## Dashboard UI & refresh behavior
+
+- **Language & layout:** the dashboard UI is in Chinese. Cards are laid out
+  in a responsive grid (`repeat(auto-fit, minmax(300px, 1fr))`): 3 cards
+  per row (2 rows) on a typical desktop width, 2 per row on tablets, 1 per
+  row on phones -- all 6 sources are never forced into a single row.
+- **Half-donut gauges:** each card uses a hand-rolled SVG semi-circle
+  (no Chart.js, no new dependency, no CDN, works offline). The arc is
+  normalized to 100 via `pathLength="100"`: the remaining portion is filled
+  in the status color (green healthy, amber below threshold, red on
+  `status: "error"`), the used portion stays muted gray, and transitions
+  animate smoothly on each update. Center text shows the real reading in
+  its real unit (`95%`, `41.12 CNY`, `51.61 GB`, `0 requests`).
+  - Percent sources (Codex, Antigravity) use the reported percentage.
+  - VPN traffic uses `remaining / raw.total_gb` (plus `used_gb` in the note).
+  - GitHub Copilot uses `remaining / entitlement` (or `percent_remaining`).
+  - Money sources (DeepSeek, TuziAPI) only return a balance, not a total,
+    so their gauge ratio is computed against a configurable reference
+    budget in `GAUGE_REFERENCE_CAPACITY` at the top of `app.js` (default
+    `100 CNY` each). This only affects the arc fill; the center number and
+    low-balance flag still use the real balance. Edit it to match your
+    own monthly budget.
+- **Name / value / reset time:** the source name sits above the gauge, the
+  numeric value + unit in the center, and the reset/refresh time below.
+  It is parsed from `raw` when available: Codex `raw.limits[].resets`
+  (e.g. `16:42 on 13 Jan` -> next occurrence date), Antigravity
+  `raw.refreshes_in` (`5d 22h 39m` added to `updated_at`), GitHub Copilot
+  `raw.quota_reset_date`. Sources without reset data in `raw` (DeepSeek,
+  TuziAPI, VPN) fall back to showing `updated_at` ("更新于 ...").
+- **Show/hide toggles:** top-right checkboxes ("Codex", "DeepSeek",
+  "TuziAPI", "Antigravity", "GitHub Copilot", "VPN") hide/show each card
+  immediately. State is saved under `localStorage` key
+  `mts.sourceVisibility.v1` and restored on reload; unchecking all shows
+  an empty-state hint.
+- **Manual refresh:** the top-right "手动刷新" button immediately re-fetches
+  `/api/status` and updates every card (including gauge animations, reset
+  lines, and the "上次刷新" clock) without waiting for the 30-second poll.
+  Fetch failures keep the last good render and show an error banner that
+  clears on the next successful fetch; the next auto-poll retries.
+- **Auto-refresh safety (30s frontend vs. backend `POLL_INTERVAL_MINUTES`):**
+  the frontend auto-poll is set to **30 seconds** (`POLL_INTERVAL_MS` in
+  `app.js`), but it only re-reads the backend's in-memory cache via
+  `GET /api/status`, which is instant and makes **zero provider calls**, so
+  it cannot trigger rate limits or CAPTCHAs. The actual collectors are
+  still driven by `POLL_INTERVAL_MINUTES` (default **5 minutes** in `.env`),
+  and that is deliberately left at 5 minutes: TuziAPI login involves a
+  slide CAPTCHA whose failed attempts are rate-limited (HTTP 429), Codex
+  and Antigravity spawn real CLI processes under PTY taking ~3-4s each per
+  poll, and GitHub Copilot calls an undocumented internal endpoint --
+  polling those every 30s would be risky and wasteful. Do **not** lower
+  `POLL_INTERVAL_MINUTES` to 30 seconds (it is expressed in whole minutes
+  anyway); keep the backend at 5 minutes and the frontend at 30 seconds.
+  This note is also shown in the page footer.
 
 ## Setup & run (Windows)
 
