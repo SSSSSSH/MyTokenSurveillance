@@ -28,6 +28,7 @@ const {
   shell,
 } = require("electron");
 const { spawn, spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
@@ -43,7 +44,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   // 仪表盘会先回退到 localStorage 的旧偏好并立即迁移写回这里。
   sourceVisibility: null,
 });
-const MIN_INTERVAL_SEC = 1;
+// 自动刷新间隔下限：避免过于频繁地触发采集（尤其 TuziAPI 的登录滑块验证码
+// 端点可能返回 429 或触发账号风控）。IPC/UI/设置加载都会强制这个下限。
+const MIN_INTERVAL_SEC = 15;
 const MAX_INTERVAL_SEC = 86400;
 const BACKEND_START_TIMEOUT_MS = 90_000;
 const BACKEND_READY_POLL_MS = 250;
@@ -80,6 +83,7 @@ let cleanupDone = false;
 let trayBalloonShown = false;
 let logStream = null;
 let envFileUsed = null;
+let localApiToken = null;
 const lastBackendLog = [];
 let settings = { ...DEFAULT_SETTINGS };
 
@@ -289,10 +293,11 @@ function findFreePort() {
   });
 }
 
-function checkBackendStatus(port, timeoutMs = 1200) {
+function checkBackendStatus(port, token, timeoutMs = 1200) {
   return new Promise((resolve) => {
+    const headers = token ? { Authorization: `Bearer ${token}` } : {};
     const req = http.get(
-      { host: "127.0.0.1", port, path: "/api/status", timeout: timeoutMs },
+      { host: "127.0.0.1", port, path: "/api/status", headers, timeout: timeoutMs },
       (res) => {
         res.resume();
         resolve(res.statusCode === 200);
@@ -306,7 +311,7 @@ function checkBackendStatus(port, timeoutMs = 1200) {
   });
 }
 
-function waitForBackend(child, port, timeoutMs) {
+function waitForBackend(child, port, token, timeoutMs) {
   return new Promise((resolve) => {
     let settled = false;
     let timer = null;
@@ -333,7 +338,7 @@ function waitForBackend(child, port, timeoutMs) {
         finish({ ok: false, error: `等待后端就绪超时（${Math.round(timeoutMs / 1000)} 秒）` });
         return;
       }
-      const ok = await checkBackendStatus(port);
+      const ok = await checkBackendStatus(port, token);
       if (settled) return;
       if (ok) {
         finish({ ok: true });
@@ -349,11 +354,18 @@ function waitForBackend(child, port, timeoutMs) {
  * 结束后端子进程：
  *   1. 关闭 stdin -> 后端看门狗检测到父进程管道关闭，正常退出（首选）；
  *   2. 超时后 child.kill()；
- *   3. 仍未退出则 Windows taskkill /T /F 杀掉整棵进程树（含 CLI 子进程）。
+ *   3. 短宽限期后无论子进程是否已自行退出，都执行 Windows taskkill /T /F
+ *      杀掉以该 PID 为根的整棵进程树（含 PyInstaller 的 Python 子进程以及
+ *      codex/agy/winpty-agent/gh 等 CLI 后代），避免它们成为孤儿进程。
  */
 function stopChild(child, timeoutMs = 2500) {
   return new Promise((resolve) => {
-    if (!child || child.exitCode !== null || child.signalCode !== null) {
+    if (!child) {
+      resolve();
+      return;
+    }
+    const pid = child.pid;
+    if (!pid) {
       resolve();
       return;
     }
@@ -367,7 +379,26 @@ function stopChild(child, timeoutMs = 2500) {
       if (t2) clearTimeout(t2);
       resolve();
     };
-    child.once("exit", finish);
+    const isAlive = () => child.exitCode === null && child.signalCode === null;
+    const killProcessTree = () => {
+      try {
+        if (process.platform === "win32") {
+          spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+            windowsHide: true,
+            stdio: "ignore",
+            timeout: 5000,
+          });
+        } else {
+          try {
+            process.kill(pid, "SIGKILL");
+          } catch {
+            /* 忽略 */
+          }
+        }
+      } catch {
+        /* 忽略 */
+      }
+    };
 
     try {
       if (child.stdin && !child.stdin.destroyed) child.stdin.end();
@@ -377,37 +408,20 @@ function stopChild(child, timeoutMs = 2500) {
 
     const graceMs = Math.min(1200, Math.max(300, timeoutMs - 1000));
     t1 = setTimeout(() => {
-      if (child.exitCode !== null || child.signalCode !== null) {
-        finish();
-        return;
-      }
-      try {
-        child.kill();
-      } catch {
-        /* 忽略 */
+      if (isAlive()) {
+        try {
+          child.kill();
+        } catch {
+          /* 忽略 */
+        }
       }
       t2 = setTimeout(() => {
-        if (child.exitCode === null && child.signalCode === null) {
-          try {
-            if (process.platform === "win32") {
-              spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-                windowsHide: true,
-                stdio: "ignore",
-                timeout: 5000,
-              });
-            } else {
-              try {
-                process.kill(child.pid, "SIGKILL");
-              } catch {
-                /* 忽略 */
-              }
-            }
-          } catch {
-            /* 忽略 */
-          }
-        }
+        // Always run the tree-kill fallback even if the child already
+        // reported an exit: the PyInstaller onefile bootloader exiting does
+        // not guarantee its Python child / collector descendants are gone.
+        killProcessTree();
         finish();
-      }, Math.max(400, timeoutMs - graceMs));
+      }, 400);
     }, graceMs);
   });
 }
@@ -458,6 +472,20 @@ async function startBackend() {
   }
   fs.mkdirSync(dataDir, { recursive: true });
   const dotenvVars = loadDotEnv();
+  // Shared-secret token for the local API: reuse API_LOCAL_TOKEN from .env
+  // when configured, otherwise generate a random per-session token. It is
+  // passed to the backend via the child env and exposed to the dashboard
+  // renderer only through the preload IPC bridge (never served over HTTP).
+  if (!localApiToken) {
+    const envToken =
+      typeof dotenvVars.API_LOCAL_TOKEN === "string" ? dotenvVars.API_LOCAL_TOKEN.trim() : "";
+    localApiToken = envToken || crypto.randomBytes(32).toString("hex");
+    logLine(
+      envToken
+        ? "使用 .env 中的 API_LOCAL_TOKEN 作为本地 API 令牌"
+        : "已为本次会话生成本地 API 令牌（通过 preload IPC 提供给仪表盘）"
+    );
+  }
   let lastError = null;
 
   for (let attempt = 1; attempt <= BACKEND_MAX_ATTEMPTS; attempt++) {
@@ -474,6 +502,7 @@ async function startBackend() {
         HOST: "127.0.0.1",
         PORT: String(port),
         CACHE_FILE_PATH: cacheFilePath,
+        API_LOCAL_TOKEN: localApiToken,
         MTS_PARENT_WATCHDOG: "1",
         PYTHONUNBUFFERED: "1",
         PYTHONIOENCODING: "utf-8",
@@ -495,7 +524,7 @@ async function startBackend() {
       }
     });
 
-    const ready = await waitForBackend(child, port, BACKEND_START_TIMEOUT_MS);
+    const ready = await waitForBackend(child, port, localApiToken, BACKEND_START_TIMEOUT_MS);
     if (ready.ok) {
       backendPort = port;
       backendReady = true;
@@ -752,6 +781,9 @@ function showAbout() {
 
 function registerIpcHandlers() {
   ipcMain.handle("settings:get", () => settings);
+  // Expose the per-session local API token to our own renderer windows only
+  // (contextIsolation + preload); the token is never served over HTTP.
+  ipcMain.handle("api:token", () => localApiToken || "");
 
   ipcMain.handle("settings:save", (_event, patch) => {
     if (!patch || typeof patch !== "object") {
@@ -764,7 +796,9 @@ function registerIpcHandlers() {
       if (!Number.isFinite(n) || !Number.isInteger(n) || n < MIN_INTERVAL_SEC || n > MAX_INTERVAL_SEC) {
         return {
           ok: false,
-          error: `刷新间隔需为 ${MIN_INTERVAL_SEC}–${MAX_INTERVAL_SEC} 之间的整数（秒）`,
+          error:
+            `刷新间隔需为 ${MIN_INTERVAL_SEC}–${MAX_INTERVAL_SEC} 之间的整数（秒）；` +
+            `下限 ${MIN_INTERVAL_SEC} 秒用于避免过于频繁地触发采集（如 TuziAPI 滑块验证码可能触发 429/账号风控）`,
         };
       }
       next.autoRefreshIntervalSec = n;
@@ -801,6 +835,7 @@ function registerIpcHandlers() {
     settingsPath,
     backendLogPath,
     envFile: envFileUsed,
+    hasLocalApiToken: Boolean(localApiToken),
   }));
 }
 
@@ -942,9 +977,23 @@ if (!gotSingleInstanceLock) {
 
   // 极端情况（主进程被强制结束前的最后同步回调）：尽量结束后端。
   process.on("exit", () => {
-    if (backendProc && backendProc.exitCode === null && backendProc.pid) {
+    const child = backendProc;
+    if (!child || !child.pid) return;
+    // child.kill() would only terminate the PyInstaller onefile bootloader,
+    // not its Python child / CLI grandchildren; kill the whole tree instead.
+    if (process.platform === "win32") {
       try {
-        backendProc.kill();
+        spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore",
+          timeout: 5000,
+        });
+      } catch {
+        /* 忽略 */
+      }
+    } else {
+      try {
+        child.kill("SIGKILL");
       } catch {
         /* 忽略 */
       }

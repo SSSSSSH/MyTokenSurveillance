@@ -58,16 +58,18 @@ import asyncio
 import os
 import platform
 import re
-import select
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
 from .base import CollectorResult, error_result, ok_result
+from ._cli_env import build_cli_env
+from .pty_cleanup import register_pty, unregister_pty
 
 SOURCE_NAME = "codex"
 UNIT = "%"
@@ -80,6 +82,11 @@ _PANEL_TIMEOUT_S = 4.0
 # Async wrapper timeout: slightly above the internal cap so the thread's
 # own deadline/cleanup normally wins.
 _ASYNC_TIMEOUT_S = _OVERALL_TIMEOUT_S + 5.0
+# Short per-read timeout so the worker thread is always interruptible; on an
+# async timeout we set its stop_event and wait at most this long for it to
+# finish PTY cleanup and exit (instead of leaving it detached in the executor).
+_POLL_SLICE_SECONDS = 0.05
+_ASYNC_CLEANUP_GRACE_S = 5.0
 
 # Terminal geometry: wide enough that the /status panel renders its
 # "label: [bar] NN% left (resets ...)" line on one line.
@@ -109,6 +116,16 @@ _PCT_RE = re.compile(
 )
 _LIMIT_WORD_RE = re.compile(r"limit\s*[:\uFF1A]?\s*(?:\[[^\]\n]{1,80}\]\s*)?$", re.IGNORECASE)
 _RESETS_RE = re.compile(r"\(resets?\s*([^)\n]{1,60})\)", re.IGNORECASE)
+
+# Codex CLI reads its own state dir (auth.json lives there) and optional
+# OpenAI credentials; it never needs the dashboard's .env secrets.
+_CODEX_ENV_VARS: tuple[str, ...] = (
+    "CODEX_HOME",
+    "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_ORG_ID",
+    "OPENAI_PROJECT_ID",
+)
 
 
 class _CollectError(Exception):
@@ -212,35 +229,80 @@ def _is_alive(proc: Any) -> bool:
         return False
 
 
-def _drain(proc: Any, hard_deadline: float, idle: float = 0.25, max_wait: float = 0.75) -> str:
+def _is_cancelled(stop_event: Optional[threading.Event]) -> bool:
+    return stop_event is not None and stop_event.is_set()
+
+
+def _sleep(stop_event: Optional[threading.Event], seconds: float) -> None:
+    """Sleep unless cancelled; raises _CollectError promptly when cancelled."""
+    if stop_event is not None:
+        if stop_event.wait(seconds):
+            raise _CollectError("Codex collection cancelled (timeout)", raw={"reason": "cancelled"})
+    else:
+        time.sleep(seconds)
+
+
+def _read_pty_chunk(proc: Any, timeout: float = _POLL_SLICE_SECONDS) -> Optional[str]:
+    """
+    Bounded read from the PTY reader socket.
+
+    pywinpty's PtyProcess.read() blocks in recv() and then loops recv(1)
+    forever if a chunk ends mid-UTF-8 sequence (truncated/malformed bytes).
+    Read the underlying socket directly with a short timeout and decode
+    defensively instead, so the call always returns within `timeout`.
+    Returns "" on timeout/no data, None on EOF/closed/error.
+    """
+    fileobj = getattr(proc, "fileobj", None)
+    if fileobj is None:
+        return None
+    try:
+        fileobj.settimeout(max(0.01, timeout))
+    except Exception:  # noqa: BLE001 - no usable socket; do not risk an unbounded read
+        return None
+    try:
+        data = fileobj.recv(8192)
+    except TimeoutError:
+        return ""
+    except (OSError, ValueError):
+        return None
+    if not data:
+        return None
+    if data == b"0011Ignore":
+        return ""
+    return data.decode("utf-8", errors="replace")
+
+
+def _drain(
+    proc: Any,
+    hard_deadline: float,
+    idle: float = 0.25,
+    max_wait: float = 0.75,
+    stop_event: Optional[threading.Event] = None,
+) -> str:
     """
     Non-blocking read of whatever the PTY has produced for up to `max_wait`
     seconds (bounded by `hard_deadline`), stopping early after `idle`
-    seconds of silence or on EOF. Uses select() on pywinpty's reader socket
-    because `PtyProcess.read()` itself blocks indefinitely.
+    seconds of silence or on EOF. Polls pywinpty's reader socket with a short
+    per-read timeout and checks `stop_event`, so async-level cancellation
+    makes this worker thread exit promptly.
     """
     chunks: list[str] = []
     now = time.monotonic()
     stop_at = min(hard_deadline, now + max_wait)
     last_data = now
     while True:
+        if _is_cancelled(stop_event):
+            raise _CollectError("Codex collection cancelled (timeout)", raw={"reason": "cancelled"})
         now = time.monotonic()
         if now >= stop_at:
             break
-        try:
-            ready, _, _ = select.select([proc], [], [], 0.1)
-        except (OSError, ValueError):
+        timeout = min(_POLL_SLICE_SECONDS, max(0.01, stop_at - now))
+        chunk = _read_pty_chunk(proc, timeout)
+        if chunk is None:
             break
-        if ready:
-            try:
-                chunk = proc.read(8192)
-            except EOFError:
-                break
-            except OSError:
-                break
-            if chunk:
-                chunks.append(chunk)
-                last_data = time.monotonic()
+        if chunk:
+            chunks.append(chunk)
+            last_data = time.monotonic()
         else:
             if not _is_alive(proc):
                 break
@@ -256,7 +318,12 @@ def _send_enter(proc: Any) -> None:
         pass
 
 
-def _send_text_then_enter(proc: Any, text: str, hard_deadline: float) -> str:
+def _send_text_then_enter(
+    proc: Any,
+    text: str,
+    hard_deadline: float,
+    stop_event: Optional[threading.Event] = None,
+) -> str:
     """
     Type a slash command like a human and submit it. Sending "/status\\r"
     in one write is unreliable in codex-cli 0.180.0 (the TUI can read both
@@ -267,12 +334,16 @@ def _send_text_then_enter(proc: Any, text: str, hard_deadline: float) -> str:
     """
     echo_text = ""
     for attempt in range(2):
+        if _is_cancelled(stop_event):
+            raise _CollectError("Codex collection cancelled (timeout)", raw={"reason": "cancelled"})
         proc.write(text)
         echo_deadline = min(hard_deadline, time.monotonic() + 1.8)
         start = time.monotonic()
         echoed = False
         while time.monotonic() < echo_deadline:
-            chunk = _drain(proc, echo_deadline, idle=0.12, max_wait=0.25)
+            chunk = _drain(
+                proc, echo_deadline, idle=0.12, max_wait=0.25, stop_event=stop_event
+            )
             if chunk:
                 echo_text += chunk
                 if text in _strip_ansi(echo_text):
@@ -283,7 +354,7 @@ def _send_text_then_enter(proc: Any, text: str, hard_deadline: float) -> str:
             if time.monotonic() - start > 1.2 and not echoed:
                 break
         if echoed or attempt == 1:
-            time.sleep(0.15)
+            _sleep(stop_event, 0.15)
             proc.write("\r")
             return echo_text
         # TUI didn't echo the text (still starting?); clear any partial
@@ -292,9 +363,11 @@ def _send_text_then_enter(proc: Any, text: str, hard_deadline: float) -> str:
             proc.write("\x15")
         except Exception:  # noqa: BLE001
             pass
-        time.sleep(0.35)
-        echo_text += _drain(proc, hard_deadline, idle=0.1, max_wait=0.35)
-    time.sleep(0.15)
+        _sleep(stop_event, 0.35)
+        echo_text += _drain(
+            proc, hard_deadline, idle=0.1, max_wait=0.35, stop_event=stop_event
+        )
+    _sleep(stop_event, 0.15)
     proc.write("\r")
     return echo_text
 
@@ -304,6 +377,10 @@ def _terminate_pty(proc: Any) -> None:
     if proc is None:
         return
     try:
+        try:
+            unregister_pty(proc)
+        except Exception:  # noqa: BLE001
+            pass
         if _is_alive(proc):
             try:
                 proc.terminate(force=True)
@@ -322,6 +399,7 @@ def _terminate_pty(proc: Any) -> None:
                         ["taskkill", "/PID", str(pid), "/T", "/F"],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
+                        env=build_cli_env(),
                         timeout=3,
                     )
                 except Exception:  # noqa: BLE001
@@ -388,7 +466,7 @@ def _parse_limits(text: str) -> list[dict[str, Any]]:
     return limits
 
 
-def _collect_sync() -> CollectorResult:
+def _collect_sync(stop_event: Optional[threading.Event] = None) -> CollectorResult:
     """Synchronous implementation; always returns a CollectorResult."""
     started = time.monotonic()
     overall_deadline = started + _OVERALL_TIMEOUT_S
@@ -396,6 +474,8 @@ def _collect_sync() -> CollectorResult:
     raw_capture = ""
 
     try:
+        if _is_cancelled(stop_event):
+            raise _CollectError("Codex collection cancelled (timeout)", raw={"reason": "cancelled"})
         argv = _resolve_codex_command()
 
         # Import lazily so a missing/non-Windows pywinpty surfaces as a
@@ -419,12 +499,22 @@ def _collect_sync() -> CollectorResult:
             cwd = os.path.expanduser("~")
 
         try:
-            proc = PtyProcess.spawn(argv, cwd=cwd, dimensions=(_PTY_ROWS, _PTY_COLS))
+            proc = PtyProcess.spawn(
+                argv,
+                cwd=cwd,
+                env=build_cli_env(_CODEX_ENV_VARS),
+                dimensions=(_PTY_ROWS, _PTY_COLS),
+            )
         except Exception as exc:  # noqa: BLE001
             raise _CollectError(
                 f"Failed to spawn `codex` under a pseudo-terminal (PTY): {exc}",
                 raw={"reason": "pty_spawn_failed", "argv": argv, "detail": str(exc)},
             ) from exc
+        try:
+            proc.fileobj.settimeout(_POLL_SLICE_SECONDS)
+        except Exception:  # noqa: BLE001 - _read_pty_chunk also sets it per call
+            pass
+        register_pty(proc, _terminate_pty)
 
         # --- Phase 1: wait until the interactive composer is ready. ---------
         ready_deadline = min(overall_deadline, time.monotonic() + _READY_TIMEOUT_S)
@@ -434,7 +524,9 @@ def _collect_sync() -> CollectorResult:
         ready = False
 
         while time.monotonic() < ready_deadline:
-            chunk = _drain(proc, ready_deadline, idle=0.2, max_wait=1.0)
+            chunk = _drain(
+                proc, ready_deadline, idle=0.2, max_wait=1.0, stop_event=stop_event
+            )
             if chunk:
                 raw_capture += chunk
                 recent = (_strip_ansi(recent) + _strip_ansi(chunk))[-4000:]
@@ -486,11 +578,15 @@ def _collect_sync() -> CollectorResult:
             )
 
         # Let the composer settle, then open the status/quota panel.
-        time.sleep(0.3)
-        raw_capture += _drain(proc, overall_deadline, idle=0.15, max_wait=0.5)
+        _sleep(stop_event, 0.3)
+        raw_capture += _drain(
+            proc, overall_deadline, idle=0.15, max_wait=0.5, stop_event=stop_event
+        )
 
         try:
-            raw_capture += _send_text_then_enter(proc, "/status", overall_deadline)
+            raw_capture += _send_text_then_enter(
+                proc, "/status", overall_deadline, stop_event=stop_event
+            )
         except Exception as exc:  # noqa: BLE001
             raise _CollectError(
                 f"Failed to send `/status` to the Codex PTY session: {exc}",
@@ -515,12 +611,16 @@ def _collect_sync() -> CollectorResult:
                 except Exception:  # noqa: BLE001
                     pass
                 # Give the background rate-limit refresh time to finish.
-                time.sleep(0.5 + 0.25 * attempt)
-                raw_capture += _drain(proc, overall_deadline, idle=0.12, max_wait=0.4)
+                _sleep(stop_event, 0.5 + 0.25 * attempt)
+                raw_capture += _drain(
+                    proc, overall_deadline, idle=0.12, max_wait=0.4, stop_event=stop_event
+                )
                 if not _is_alive(proc):
                     break
                 try:
-                    raw_capture += _send_text_then_enter(proc, "/status", overall_deadline)
+                    raw_capture += _send_text_then_enter(
+                        proc, "/status", overall_deadline, stop_event=stop_event
+                    )
                 except Exception:  # noqa: BLE001
                     break
                 panel_raw = ""
@@ -530,7 +630,9 @@ def _collect_sync() -> CollectorResult:
             attempt_started = time.monotonic()
             resent_enter = False
             while time.monotonic() < attempt_deadline:
-                chunk = _drain(proc, attempt_deadline, idle=0.2, max_wait=0.5)
+                chunk = _drain(
+                    proc, attempt_deadline, idle=0.2, max_wait=0.5, stop_event=stop_event
+                )
                 if chunk:
                     raw_capture += chunk
                     panel_raw += chunk
@@ -614,19 +716,28 @@ async def collect() -> CollectorResult:
     """
     Read live Codex usage/quota by driving the `codex` CLI in a hidden PTY.
     Runs the blocking PTY work in a worker thread and is bounded by a firm
-    timeout; never raises.
+    timeout; never raises. On timeout the worker's stop_event is set and we
+    wait briefly for it to terminate its PTY and exit (the read loop polls
+    with a short timeout), so timed-out calls do not leak executor threads.
     """
+    stop_event = threading.Event()
+    future = asyncio.get_running_loop().run_in_executor(None, _collect_sync, stop_event)
     try:
-        return await asyncio.wait_for(
-            asyncio.to_thread(_collect_sync), timeout=_ASYNC_TIMEOUT_S
-        )
+        return await asyncio.wait_for(asyncio.shield(future), timeout=_ASYNC_TIMEOUT_S)
     except asyncio.TimeoutError:
+        stop_event.set()
+        # Give the worker thread a bounded chance to observe stop_event,
+        # terminate the PTY in its finally block, and return.
+        try:
+            await asyncio.wait_for(asyncio.shield(future), timeout=_ASYNC_CLEANUP_GRACE_S)
+        except Exception:  # noqa: BLE001 - best-effort cleanup wait
+            pass
         return error_result(
             SOURCE_NAME,
             unit=UNIT,
             error=(
                 f"Timed out after {_ASYNC_TIMEOUT_S:.0f}s reading Codex usage "
-                "from the `codex` CLI via PTY."
+                "from the `codex` CLI via PTY; PTY cleanup was requested."
             ),
             raw={"reason": "overall_timeout"},
         )

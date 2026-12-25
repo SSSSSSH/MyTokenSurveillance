@@ -40,16 +40,20 @@ but are unused: there is no HTTP endpoint to authenticate against.
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import shutil
-import signal
 import socket
+import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Optional
 
 from .base import CollectorResult, error_result, ok_result
+from ._cli_env import build_cli_env
+from .pty_cleanup import register_pty, unregister_pty
 
 SOURCE_NAME = "antigravity"
 
@@ -57,11 +61,23 @@ SOURCE_NAME = "antigravity"
 # and a live query takes ~3s on this machine (spawn+ready ~0.4s, `/usage`
 # panel ~2.5s), so 10s leaves plenty of headroom without stalling a poll.
 POLL_TIMEOUT_SECONDS = 10.0
+_ASYNC_TIMEOUT_S = POLL_TIMEOUT_SECONDS + 2.0
 _READY_TIMEOUT_SECONDS = 5.0
 _USAGE_GRACE_SECONDS = 0.3
 _POLL_SLICE_SECONDS = 0.05
+_ASYNC_CLEANUP_GRACE_S = 5.0
 # Wide terminal so the TUI renders the canvas/panel without hard wrapping.
 _PTY_DIMENSIONS = (50, 200)
+
+# Antigravity CLI stores its login under the user's profile (~/.gemini) and
+# may read Gemini/Google API vars; it must not receive the dashboard's .env
+# secrets (DeepSeek/TuziAPI/VPN credentials).
+_ANTIGRAVITY_ENV_VARS: tuple[str, ...] = (
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GEMINI_CONFIG_DIR",
+    "ANTIGRAVITY_HOME",
+)
 
 _ANSI_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"           # CSI: colors, cursor moves, DSR, ...
@@ -119,7 +135,7 @@ def _parse_usage(text: str) -> Optional[dict[str, Any]]:
             value = float(raw)
         except ValueError:
             continue
-        if 0.0 <= value <= 100.0:
+        if math.isfinite(value) and 0.0 <= value <= 100.0:
             percentages.append(value)
     if not percentages and "Weekly Limit Remaining" in text:
         # Heading present but layout differed; accept a rendered progress bar.
@@ -128,7 +144,7 @@ def _parse_usage(text: str) -> Optional[dict[str, Any]]:
                 value = float(raw)
             except ValueError:
                 continue
-            if 0.0 <= value <= 100.0:
+            if math.isfinite(value) and 0.0 <= value <= 100.0:
                 percentages.append(value)
     if not percentages:
         return None
@@ -175,8 +191,9 @@ def _tail(text: str, limit: int = 600) -> str:
 class _PtySession:
     """Accumulate output from a pywinpty process with bounded reads."""
 
-    def __init__(self, proc: Any) -> None:
+    def __init__(self, proc: Any, stop_event: Optional[threading.Event] = None) -> None:
         self.proc = proc
+        self.stop_event = stop_event
         self._raw = bytearray()
         try:
             # pywinpty's read() blocks on this socket; a short timeout lets
@@ -198,6 +215,8 @@ class _PtySession:
         or the monotonic `deadline`."""
         grace_end: Optional[float] = None
         while True:
+            if self.stop_event is not None and self.stop_event.is_set():
+                raise RuntimeError("Antigravity usage collection cancelled (timeout)")
             now = time.monotonic()
             if grace_end is not None:
                 if now >= grace_end:
@@ -221,39 +240,68 @@ class _PtySession:
         return self.text()
 
 
+def _is_alive(proc: Any) -> bool:
+    try:
+        return bool(proc.isalive())
+    except Exception:  # noqa: BLE001 - dead/closed PTY handle
+        return False
+
+
 def _terminate_pty(proc: Any) -> None:
-    """Best-effort cleanup so no agy process outlives a poll."""
+    """Best-effort cleanup so no agy process outlives a poll.
+
+    Always closes the pywinpty handle in a ``finally`` block -- even when
+    ``terminate(force=True)`` already made ``isalive()`` report False --
+    because ``close()`` is what releases the ConPTY socket/winpty-agent
+    handles.  On Windows a still-live PTY is hard-killed together with its
+    process tree via ``taskkill /T /F`` (same pattern as ``codex.py``).
+    """
     if proc is None:
         return
     try:
-        if proc.isalive():
-            proc.terminate(force=True)
-    except Exception:
-        pass
-    try:
-        if proc.isalive():
-            pid = getattr(proc, "pid", None)
-            if pid:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except Exception:
-                    pass
+        try:
+            unregister_pty(proc)
+        except Exception:  # noqa: BLE001
+            pass
+        if _is_alive(proc):
+            try:
+                proc.terminate(force=True)
+            except Exception:  # noqa: BLE001
+                pass
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline and _is_alive(proc):
             time.sleep(0.05)
-    except Exception:
-        pass
-    try:
-        if proc.isalive():
+        if _is_alive(proc):
+            # Last-resort hard kill of the whole process tree on Windows so
+            # we never leave an orphaned agy.exe / winpty-agent.exe behind.
+            pid = getattr(proc, "pid", None)
+            if sys.platform == "win32" and pid:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+    finally:
+        try:
             proc.close(force=True)
-    except Exception:
-        pass
+        except Exception:  # noqa: BLE001
+            pass
 
 
-def _query_usage_sync() -> dict[str, Any]:
+def _query_usage_sync(stop_event: Optional[threading.Event] = None) -> dict[str, Any]:
     """Drive `agy` in a ConPTY and return parsed usage info.
 
     Runs in a worker thread (see `collect`). Raises on any failure; the
-    public `collect()` converts that to `error_result(...)`.
+    public `collect()` converts that to `error_result(...)`. `stop_event`
+    lets an async-level timeout cancel the read loop promptly so the thread
+    (and its PTY cleanup in `finally`) finishes instead of leaking.
     """
+    if stop_event is not None and stop_event.is_set():
+        raise RuntimeError("Antigravity usage collection cancelled (timeout)")
     try:
         from winpty import Backend, PtyProcess
     except ImportError as exc:  # pragma: no cover - dependency is in requirements.txt
@@ -275,13 +323,15 @@ def _query_usage_sync() -> dict[str, Any]:
         try:
             proc = PtyProcess.spawn(
                 [agy],
+                env=build_cli_env(_ANTIGRAVITY_ENV_VARS),
                 dimensions=_PTY_DIMENSIONS,
                 backend=Backend.ConPTY,
             )
         except Exception as exc:
             raise RuntimeError(f"failed to spawn agy under ConPTY: {exc}") from exc
+        register_pty(proc, _terminate_pty)
 
-        session = _PtySession(proc)
+        session = _PtySession(proc, stop_event)
 
         # 1) Wait for the TUI prompt (or a bounded idle-ish fallback).
         ready_deadline = min(deadline, time.monotonic() + _READY_TIMEOUT_SECONDS)
@@ -305,6 +355,8 @@ def _query_usage_sync() -> dict[str, Any]:
             )
 
         # 2) Send `/usage` as if typed by a human.
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("Antigravity usage collection cancelled (timeout)")
         proc.write("/usage\r")
 
         # 3) Wait for the rendered usage panel (or the overall deadline).
@@ -332,18 +384,29 @@ def _query_usage_sync() -> dict[str, Any]:
 
 async def collect() -> CollectorResult:
     """Poll Antigravity's weekly quota by driving the live `agy` CLI."""
+    stop_event = threading.Event()
+    timeout = _ASYNC_TIMEOUT_S
+    future = asyncio.get_running_loop().run_in_executor(
+        None, _query_usage_sync, stop_event
+    )
     try:
-        data = await asyncio.wait_for(
-            asyncio.to_thread(_query_usage_sync),
-            timeout=POLL_TIMEOUT_SECONDS + 2.0,
-        )
+        data = await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
     except asyncio.TimeoutError:
+        stop_event.set()
+        # Let the worker thread see stop_event, terminate its PTY in the
+        # finally block, and exit (bounded by its short socket timeout).
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(future), timeout=_ASYNC_CLEANUP_GRACE_S
+            )
+        except Exception:  # noqa: BLE001 - best-effort cleanup wait
+            pass
         return error_result(
             SOURCE_NAME,
             unit="%",
             error=(
                 "Antigravity usage query timed out after "
-                f"{POLL_TIMEOUT_SECONDS + 2.0:.0f}s driving `agy` under ConPTY."
+                f"{timeout:.0f}s driving `agy` under ConPTY; PTY cleanup was requested."
             ),
             raw={"reason": "timeout"},
         )
@@ -362,6 +425,13 @@ async def collect() -> CollectorResult:
             SOURCE_NAME,
             unit="%",
             error=f"failed to parse Antigravity usage percentage: {exc}",
+            raw={"reason": "parse_failed", "parsed": data},
+        )
+    if not math.isfinite(value):
+        return error_result(
+            SOURCE_NAME,
+            unit="%",
+            error=f"Antigravity usage percentage was not finite: {value!r}",
             raw={"reason": "parse_failed", "parsed": data},
         )
 

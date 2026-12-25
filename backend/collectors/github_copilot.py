@@ -68,18 +68,38 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import shutil
 import subprocess
 from typing import Any, Optional, Tuple
 
 from .base import CollectorResult, error_result, ok_result
+from ._cli_env import build_cli_env
+from .pty_cleanup import register_process, unregister_process
 
 SOURCE_NAME = "github_copilot"
 
 _ENDPOINT = "/copilot_internal/user"
 _TIMEOUT_SECONDS = 15.0
 _ERR_SNIPPET_CHARS = 400
+
+# `gh` only needs its own auth/config/network variables; never the full
+# backend environment (which contains DeepSeek/TuziAPI/VPN credentials).
+_GH_ENV_VARS: tuple[str, ...] = (
+    "GH_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
+    "GH_HOST",
+    "GH_CONFIG_DIR",
+    "GH_PROMPT_DISABLED",
+    "GH_NO_UPDATE_NOTIFIER",
+    "GH_PAGER",
+    "GH_DEBUG",
+    "NO_COLOR",
+    "CLICOLOR",
+)
 
 _GH_NOT_FOUND_MSG = (
     "`gh` CLI not found. Install it once with "
@@ -128,22 +148,50 @@ def _snippet(text: str) -> str:
 
 def _run_gh(gh_path: str) -> subprocess.CompletedProcess:
     """Run the gh command synchronously (called in a worker thread)."""
-    env = os.environ.copy()
+    # Explicit minimal environment: do not inherit the dashboard's secrets.
+    env = build_cli_env(_GH_ENV_VARS)
     # Prevent gh from trying to prompt/update in a background poller.
     env.setdefault("GH_PROMPT_DISABLED", "1")
     env.setdefault("GH_NO_UPDATE_NOTIFIER", "1")
     env.setdefault("NO_COLOR", "1")
-    return subprocess.run(
-        _gh_command(gh_path),
+    argv = _gh_command(gh_path)
+    proc = subprocess.Popen(
+        argv,
         stdin=subprocess.DEVNULL,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=_TIMEOUT_SECONDS,
         env=env,
-        check=False,
     )
+    # Track the live child so a backend shutdown can kill it even while
+    # communicate() is blocked here (see pty_cleanup.cleanup_active_sessions).
+    register_process(proc)
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            try:
+                if os.name == "nt" and proc.pid:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3,
+                    )
+                else:
+                    proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                proc.communicate(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    finally:
+        unregister_process(proc)
 
 
 def _looks_like_auth_failure(returncode: int, combined_output: str) -> bool:
@@ -203,13 +251,22 @@ def _extract_premium_quota(payload: Any) -> Tuple[Optional[float], str]:
     if not _is_number(remaining):
         remaining = quota.get("quota_remaining")
     if _is_number(remaining):
+        if not math.isfinite(float(remaining)):
+            raise ValueError(f"non-finite remaining quota value: {remaining!r}")
         return float(remaining), "requests"
 
     entitlement = quota.get("entitlement")
     percent_remaining = quota.get("percent_remaining")
     if _is_number(entitlement) and _is_number(percent_remaining):
-        return round(float(entitlement) * float(percent_remaining) / 100.0, 2), "requests"
+        computed = round(float(entitlement) * float(percent_remaining) / 100.0, 2)
+        if not math.isfinite(computed):
+            raise ValueError(
+                "non-finite computed Copilot quota from entitlement/percent_remaining"
+            )
+        return computed, "requests"
     if _is_number(percent_remaining):
+        if not math.isfinite(float(percent_remaining)):
+            raise ValueError(f"non-finite percent_remaining value: {percent_remaining!r}")
         return float(percent_remaining), "%"
 
     raise ValueError(

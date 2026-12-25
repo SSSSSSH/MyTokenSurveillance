@@ -50,6 +50,28 @@ load_dotenv()
 import uvicorn  # noqa: E402
 
 from backend.main import app  # noqa: E402
+from backend.collectors.pty_cleanup import (  # noqa: E402
+    cleanup_active_sessions,
+    register_atexit_cleanup,
+)
+
+# Bounded window for collector PTYs/child processes to clean up before the
+# backend process actually exits during Electron shutdown.
+_SHUTDOWN_CLEANUP_TIMEOUT_S = 1.5
+
+
+def _cleanup_active_collectors() -> None:
+    """Give any in-flight collector PTYs a bounded chance to terminate.
+
+    The collectors register their live pywinpty sessions (and ``gh``
+    subprocesses) in ``backend.collectors.pty_cleanup``.  This must run before
+    ``os._exit`` because a mid-poll worker thread's own
+    ``finally: _terminate_pty(proc)`` would be skipped by the hard exit.
+    """
+    try:
+        cleanup_active_sessions(timeout=_SHUTDOWN_CLEANUP_TIMEOUT_S)
+    except Exception:  # noqa: BLE001 - shutdown must never fail
+        pass
 
 
 def _start_parent_watchdog() -> None:
@@ -64,22 +86,27 @@ def _start_parent_watchdog() -> None:
         return
 
     def _watch() -> None:
+        stream = sys.stdin.buffer if sys.stdin is not None else None
+        if stream is None:
+            return
         try:
-            stream = sys.stdin.buffer if sys.stdin is not None else None
-            if stream is None:
-                return
             while True:
                 chunk = stream.read(1)
                 if not chunk:
                     break
         except Exception:  # noqa: BLE001 - stdin may be closed/invalid, treat as parent gone
             pass
+        # Parent is gone (or stdin was closed on graceful shutdown): terminate
+        # any collector PTYs/children that are still mid-poll before exiting.
+        _cleanup_active_collectors()
         os._exit(0)
 
     threading.Thread(target=_watch, name="mts-parent-watchdog", daemon=True).start()
 
 
 def main() -> None:
+    # Also clean up on normal interpreter exit (uvicorn graceful shutdown).
+    register_atexit_cleanup(_SHUTDOWN_CLEANUP_TIMEOUT_S)
     _start_parent_watchdog()
 
     host = os.environ.get("HOST", "127.0.0.1")
