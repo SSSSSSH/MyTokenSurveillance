@@ -281,6 +281,7 @@ def _terminate_pty(proc: Any) -> None:
                         ["taskkill", "/PID", str(pid), "/T", "/F"],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
+                        env=build_cli_env(),
                         timeout=3,
                     )
                 except Exception:  # noqa: BLE001

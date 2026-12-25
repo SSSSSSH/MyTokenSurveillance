@@ -11,10 +11,13 @@
  *   - Override the interpreter with the MTS_PYTHON env var if needed, e.g.
  *     set MTS_PYTHON=C:\Python312\python.exe
  *
- * Also stages electron/resources/.env from the repo-root .env (when present)
- * so electron-builder can embed the owner's collector credentials in the
- * packaged app. Delete electron/resources/.env (or build with --no-env) if
- * you do not want secrets inside the distributable.
+ * Also stages electron/resources/.env.example (blank template) for
+ * electron-builder. The repo-root .env is NEVER copied into the packaged
+ * resources: distributables must not contain the owner's real credentials.
+ * End users place their own .env next to the installed app (or in
+ * %APPDATA%\MyTokenSurveillance\.env), as documented in BUILD.md/README.md.
+ *   --no-env is accepted as a legacy no-op (never embedding is now the only
+ *   behaviour; --with-env is intentionally not supported).
  */
 
 import { spawnSync } from "node:child_process";
@@ -27,7 +30,13 @@ const electronDir = path.resolve(scriptDir, "..");
 const repoRoot = path.resolve(electronDir, "..");
 
 const args = process.argv.slice(2);
-const skipEnv = args.includes("--no-env");
+if (args.includes("--with-env")) {
+  console.error(
+    "[build-backend] --with-env is disabled: packaged builds must never contain " +
+      "real credentials. Put .env next to the app or in %APPDATA%\\MyTokenSurveillance\\.env instead."
+  );
+  process.exit(1);
+}
 
 function findPython() {
   const candidates = [
@@ -63,21 +72,32 @@ if (!fs.existsSync(path.join(frontendDir, "index.html"))) {
   process.exit(1);
 }
 
-// --- Stage resources (env + example) for electron-builder ------------------
+// --- Stage resources for electron-builder -----------------------------------
+// Security: never copy the repo-root .env (real API keys/passwords/cookies)
+// into electron/resources/, because electron-builder packs that directory
+// into every installer/portable exe. Only the blank .env.example template is
+// shipped; the end user supplies their own .env at runtime.
 const resourcesDir = path.join(electronDir, "resources");
 fs.mkdirSync(resourcesDir, { recursive: true });
-const repoEnv = path.join(repoRoot, ".env");
 const stagedEnv = path.join(resourcesDir, ".env");
-if (!skipEnv && fs.existsSync(repoEnv)) {
-  fs.copyFileSync(repoEnv, stagedEnv);
-  console.log("[build-backend] Staged repo .env -> electron/resources/.env (embedded into the packaged app).");
-} else {
-  if (fs.existsSync(stagedEnv)) fs.rmSync(stagedEnv, { force: true });
-  console.log("[build-backend] No .env staged; the packaged app will look for .env next to the exe or in userData.");
+if (fs.existsSync(stagedEnv)) {
+  fs.rmSync(stagedEnv, { force: true });
 }
+// Also remove any other dotenv variants (but keep .env.example) left behind
+// by older builds so no real secrets can slip into the distributable.
+for (const name of fs.readdirSync(resourcesDir)) {
+  if (name.startsWith(".env.") && name !== ".env.example") {
+    fs.rmSync(path.join(resourcesDir, name), { force: true });
+  }
+}
+console.log(
+  "[build-backend] Not embedding repo .env; the packaged app will look for " +
+    "the user's own .env next to the exe or in %APPDATA%\\MyTokenSurveillance\\.env."
+);
 const exampleEnv = path.join(repoRoot, ".env.example");
 if (fs.existsSync(exampleEnv)) {
   fs.copyFileSync(exampleEnv, path.join(resourcesDir, ".env.example"));
+  console.log("[build-backend] Staged blank .env.example -> electron/resources/.env.example.");
 }
 
 // --- Run PyInstaller --------------------------------------------------------

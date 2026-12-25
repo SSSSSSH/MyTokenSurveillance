@@ -15,7 +15,7 @@ MyTokenSurveillance-<version>-setup.exe / -portable.exe   ← 单文件分发
     └── resources/
         ├── backend/mts-backend.exe   PyInstaller onefile 冻结的 FastAPI + uvicorn 后端（约 25 MB）
         │                             └── 内嵌 backend/ Python 代码 + frontend/ 仪表盘静态资源
-        └── .env / .env.example       构建时从仓库根目录暂存的采集器配置（.env 可选）
+        └── .env.example              空白配置模板（绝不内嵌仓库真实 .env）
 ```
 
 - `electron/backend_entry.py` 是 PyInstaller 入口：加载 `.env`，启动
@@ -132,14 +132,21 @@ npm run pack            # 仅生成 win-unpacked 目录，不生成安装包
 3. 便携版 exe 所在目录（`PORTABLE_EXECUTABLE_DIR`）下的 `.env`；
 4. exe 所在目录下的 `.env`；
 5. `%APPDATA%\MyTokenSurveillance\.env`；
-6. 打包内嵌的 `resources\.env`。
+6. 打包内嵌的 `resources\.env`（仅兼容旧版本；新构建不再包含）。
 
-构建时如果仓库根目录存在 `.env`，`npm run backend` 会把它复制到
-`electron/resources/.env`（已 gitignore，绝不提交）并一起嵌入安装包，因此
-**“一个 exe 即可在任意 Windows 机器上运行”**，直接沿用构建机上的采集器凭据。
-如果不想把密钥打进分发文件，构建前删除 `electron/resources/.env` 或执行
-`node scripts/build-backend.mjs --no-env`，之后在目标机器的 exe 同目录或
-`%APPDATA%\MyTokenSurveillance\.env` 放置 `.env` 即可。
+**安全：构建产物绝不包含真实 `.env`。** `npm run backend` / `npm run dist`
+只把仓库根目录的 `.env.example`（所有凭据值为空）复制到
+`electron/resources/.env.example`，并在构建前删除 `electron/resources/.env`
+以及任何遗留的 `.env.*` 文件；`electron-builder` 的 `extraResources` 过滤器
+也只打包 `.env.example`。因此安装版/便携版 exe 中不含任何构建机的
+`DEEPSEEK_API_KEY`、`TUZIAPI_*`、`VPN_TRAFFIC_*` 等真实凭据。
+
+终端用户需要自己准备配置：把安装目录（便携版为 exe 所在目录）下的
+`.env.example` 复制为 `.env` 并填入自己的凭据，或直接放到
+`%APPDATA%\MyTokenSurveillance\.env`（推荐，安装目录只读时也可用）。
+主进程启动时会按上面的查找顺序读取它并注入后端；缺少 `.env` 时应用仍可
+启动，但依赖凭据的采集器会显示错误，CLI 类采集器（`codex`/`agy`/`gh`）
+仍使用本机 CLI 的登录态。
 
 部分采集器依赖本机 CLI（`codex`、`agy`、`gh`）及各自的登录态，它们不进安装包；
 目标机器上若没有这些 CLI 或未登录，对应卡片会显示“异常”及原因，其余卡片不受影响。

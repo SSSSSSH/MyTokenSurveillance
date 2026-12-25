@@ -178,6 +178,7 @@ def _run_gh(gh_path: str) -> subprocess.CompletedProcess:
                         ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
+                        env=build_cli_env(),
                         timeout=3,
                     )
                 else:

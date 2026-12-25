@@ -25,6 +25,8 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
+from ._cli_env import build_cli_env
+
 # Length of the bounded cleanup window used by the shutdown hooks.
 DEFAULT_CLEANUP_TIMEOUT_S = 1.5
 
@@ -55,6 +57,7 @@ def _kill_process_tree(pid: Any) -> None:
                 ["taskkill", "/PID", str(pid_int), "/T", "/F"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=build_cli_env(),
                 timeout=5,
             )
         except Exception:  # noqa: BLE001
