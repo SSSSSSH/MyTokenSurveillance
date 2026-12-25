@@ -20,6 +20,7 @@ standalone browser dashboard) triggers selective collection via
 ```
 backend/
   main.py            FastAPI app: GET /api/status, POST /api/refresh, serves the frontend, startup hook
+                      (shared-secret token + localhost Host/Origin guard on /api/*)
   scheduler.py        on-demand selective refresh helper (no APScheduler / no background timer)
   cache.py            In-memory snapshot cache, mirrored to data/snapshot_cache.json
   config.py           Reads .env (CACHE_FILE_PATH, HOST, PORT)
@@ -81,6 +82,34 @@ BUILD.md               桌面客户端 .exe 的构建与打包说明
    that source's threshold in the `LOW_BALANCE_THRESHOLDS` object at the
    top of `app.js` (edit that object to tune thresholds per source).
 
+### Local API authentication (desktop + standalone)
+
+`GET /api/status` and `POST /api/refresh` require a shared-secret token plus a
+localhost `Host` (and, when a browser sends one, a same-origin localhost
+`Origin`). Requests without a valid token get HTTP 401; non-localhost
+`Host`/`Origin` (e.g. DNS-rebinding pages) get HTTP 403. This stops other
+local processes or malicious webpages from reading account/quota data or
+triggering real collectors (TuziAPI CAPTCHA attempts, `codex`/`agy` CLI
+spawns, GitHub internal endpoint calls).
+
+- **Electron desktop app:** the main process generates a random per-session
+  token (or reuses `API_LOCAL_TOKEN` from the user's `.env`) and passes it to
+  the backend via the child-process environment; the dashboard receives the
+  same token only through the preload IPC bridge (`getApiToken`) and sends it
+  as `Authorization: Bearer <token>`. No configuration is needed.
+- **Standalone web mode:** set a fixed `API_LOCAL_TOKEN` in `.env`, or leave
+  it blank and copy the random token printed once in the backend startup log
+  (`Local API token generated ...`). Paste it into the dashboard's ⚙ 设置
+  dialog (stored in `localStorage`), or open the page once as
+  `http://127.0.0.1:8000/?token=<token>` (it is saved and stripped from the
+  address bar). `curl` can pass it as `Authorization: Bearer <token>` or
+  `?token=<token>`.
+
+The on-disk snapshot cache is also sanitized on load/update: any non-finite
+float (`NaN`/`Infinity`) from an older corrupted cache or a malformed provider
+response is discarded/replaced with an error card and the clean cache is
+rewritten, so `/api/status` cannot stay stuck at HTTP 500 after a bad value.
+
 ## Dashboard UI & refresh behavior
 
 - **Language & layout:** the dashboard UI is in Chinese. Cards are laid out
@@ -128,16 +157,24 @@ BUILD.md               桌面客户端 .exe 的构建与打包说明
   control lives in the frontend:
   - **Auto-refresh OFF (default):** no polling at all. The dashboard only
     updates when the user clicks "手动刷新".
-  - **Auto-refresh ON with interval N seconds:** every N seconds the
-    frontend calls `POST /api/refresh` with a `sources` list containing only
+   - **Auto-refresh ON with interval N seconds:** every N seconds the
+     frontend calls `POST /api/refresh` with a `sources` list containing only
     the currently-visible sources (the checked boxes above the cards). The
     backend collects just those sources; hidden sources stay stale and are
     never polled/updated until the user shows them and a refresh runs.
   - The settings (auto-refresh toggle + interval) are read from Electron IPC
     / `settings.json` in the desktop client, or from `localStorage` key
-    `mts.refreshSettings.v1` in standalone browser mode (the ⚙ 设置 button
-    opens an in-page dialog there). The footer shows whether auto-refresh is
-    ON/OFF and the active interval.
+     `mts.refreshSettings.v1` in standalone browser mode (the ⚙ 设置 button
+     opens an in-page dialog there). The footer shows whether auto-refresh is
+     ON/OFF and the active interval.
+   - **Minimum interval floor (15 s):** the Electron settings UI/IPC, the
+     settings loader, and the standalone modal all clamp/reject intervals
+     below 15 seconds (max 86400), with a label/tooltip explaining why.
+   - **TuziAPI CAPTCHA/login cooldown:** after a failed slide-CAPTCHA/login
+     attempt, `backend/collectors/tuziapi.py` keeps an in-memory 45 s (60 s
+     on HTTP 429) cooldown during which `collect()` returns a clear
+     `rate-limit cooldown active` error instead of re-solving the CAPTCHA, so
+     even a misconfigured client cannot hammer TuziAPI into 429/risk-control.
   - Caveat: because the backend no longer polls on its own, the first launch
     after this change shows the last cached snapshot until the user enables
     auto-refresh or clicks "手动刷新".
@@ -178,6 +215,10 @@ Either script will, on first run:
    from `.env` (defaults to `127.0.0.1:8000`).
 
 Then open **http://127.0.0.1:8000/** in a browser.
+On first start the backend logs a random local API token (`Local API token
+generated ...`) unless `API_LOCAL_TOKEN` is set in `.env`; paste it into the
+dashboard's ⚙ 设置 dialog (or open `/?token=<token>` once). See "Local API
+authentication" above.
 
 ### Windows 桌面客户端（单文件 .exe，无需单独安装 Python/Node）
 
@@ -187,6 +228,12 @@ Then open **http://127.0.0.1:8000/** in a browser.
 间隔，默认关闭、关闭时完全不轮询；开启后每 N 秒只刷新当前显示的数据源）和
 “退出”（干净关闭后端）。刷新设置与 6 个数据源的显隐状态都保存在
 `%APPDATA%\MyTokenSurveillance\settings.json`，重启后自动恢复。
+
+**分发包不含任何真实凭据：** 构建时只会把空白的 `.env.example` 放进
+`resources/`，仓库根目录的 `.env` 不会被复制进安装版/便携版 exe。使用者
+需把自己填好的 `.env` 放在 exe 同目录（安装版可为安装目录）或
+`%APPDATA%\MyTokenSurveillance\.env`，应用启动时会自动读取；详见
+[BUILD.md](BUILD.md) 的“`.env` 与采集器凭据”一节。
 
 ```powershell
 # 构建机一次性准备（详见 BUILD.md）
@@ -219,6 +266,7 @@ See `.env.example` for the full, authoritative list. Summary:
 | --- | --- |
 | `CACHE_FILE_PATH` | Path to the on-disk snapshot cache mirror |
 | `HOST`, `PORT` | Where uvicorn binds (used by start.ps1 / start.bat) |
+| `API_LOCAL_TOKEN` | Shared-secret token for `/api/status` + `/api/refresh`; Electron generates/passes one automatically, standalone can set a fixed value or use the token printed at startup |
 | `CODEX_API_KEY`, `CODEX_SESSION_COOKIE` | Unused/reserved for back-compat; the Codex collector drives the local `codex` CLI and needs no env vars |
 | `DEEPSEEK_API_KEY` | DeepSeek collector credentials |
 | `TUZIAPI_API_KEY` | TuziAPI collector credentials |
@@ -233,6 +281,11 @@ collection via `POST /api/refresh`.
 
 `.env` is gitignored -- never commit real credentials. Only `.env.example`
 (with blank values) is tracked in git.
+
+Packaged desktop builds (`electron/`, `npm run dist`) also never embed the
+repo-root `.env`: they ship only the blank `.env.example`, and the end user
+places their own `.env` next to the installed/portable exe or in
+`%APPDATA%\MyTokenSurveillance\.env` (see [BUILD.md](BUILD.md)).
 
 ## Collector interface contract
 

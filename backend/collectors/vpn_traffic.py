@@ -41,6 +41,7 @@ ENV VARS (see .env.example):
 
 from __future__ import annotations
 
+import math
 import os
 import re
 from typing import Optional, Tuple
@@ -145,6 +146,9 @@ def _parse_usage_gb(html: str) -> Tuple[Optional[float], Optional[float], Option
     except (ValueError, KeyError) as exc:
         return None, None, f"failed to parse usage numbers: {exc}"
 
+    if not (math.isfinite(used_gb) and math.isfinite(total_gb)):
+        return None, None, "parsed usage numbers were not finite (malformed or overflowing values)"
+
     return used_gb, total_gb, None
 
 
@@ -170,6 +174,13 @@ async def collect() -> CollectorResult:
                 return error_result(SOURCE_NAME, unit="GB", error=parse_error, raw={"html_len": len(html)})
 
             remaining_gb = total_gb - used_gb
+            if not math.isfinite(remaining_gb):
+                return error_result(
+                    SOURCE_NAME,
+                    unit="GB",
+                    error="remaining traffic calculation was not finite (malformed usage values)",
+                    raw={"used_gb": used_gb, "total_gb": total_gb},
+                )
             return ok_result(
                 SOURCE_NAME,
                 value=round(remaining_gb, 3),

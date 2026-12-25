@@ -50,4 +50,11 @@ contextBridge.exposeInMainWorld("mtsDesktop", {
 
   /** 应用信息（版本、后端端口、日志路径等），用于“关于/诊断”展示 */
   getAppInfo: () => ipcRenderer.invoke("app:info"),
+
+  /**
+   * 本地后端 API 令牌（仅桌面客户端可用）。仪表盘请求 /api/status 与
+   * /api/refresh 时需通过 `Authorization: Bearer <token>` 携带；令牌由主
+   * 进程生成或从 .env 的 API_LOCAL_TOKEN 读取，并只通过此 IPC 暴露给界面。
+   */
+  getApiToken: () => ipcRenderer.invoke("api:token"),
 });

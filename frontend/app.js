@@ -64,13 +64,17 @@
     autoRefresh: false,
     autoRefreshIntervalSec: 60,
   });
-  const MIN_INTERVAL_SEC = 1;
+  // 最小 15 秒：避免过高频采集触发 TuziAPI 滑块验证码 429/账号风控。
+  const MIN_INTERVAL_SEC = 15;
   const MAX_INTERVAL_SEC = 86400;
   // localStorage 中保存右上角显隐开关状态的 key（浏览器独立模式使用；
   // Electron 中作为 settings.json 尚未保存显隐状态时的迁移兜底）。
   const STORAGE_KEY = "mts.sourceVisibility.v1";
   // localStorage 中保存自动刷新开关 + 间隔的 key（仅浏览器独立模式使用）。
   const REFRESH_SETTINGS_STORAGE_KEY = "mts.refreshSettings.v1";
+  // localStorage 中保存本地后端 API 令牌的 key（仅浏览器独立模式使用；
+  // 令牌显示在后端启动日志中，或来自 .env 的 API_LOCAL_TOKEN）。
+  const API_TOKEN_STORAGE_KEY = "mts.apiToken.v1";
 
   // 半圆仪表几何：viewBox 240x136，圆心 (120,122)，半径 96，左端点到右端点。
   // pathLength="100" 把整条弧线归一化为 100，剩余百分比直接映射为 dasharray/dashoffset。
@@ -742,18 +746,65 @@
     return data;
   }
 
+  function getStoredApiToken() {
+    try {
+      const token = localStorage.getItem(API_TOKEN_STORAGE_KEY);
+      return token ? token.trim() : "";
+    } catch (err) {
+      return "";
+    }
+  }
+
+  function setStoredApiToken(token) {
+    try {
+      if (token) localStorage.setItem(API_TOKEN_STORAGE_KEY, token);
+      else localStorage.removeItem(API_TOKEN_STORAGE_KEY);
+    } catch (err) {
+      console.warn("保存本地 API 令牌失败：", err);
+    }
+  }
+
+  async function getApiToken() {
+    const bridge = window.mtsDesktop;
+    if (bridge && typeof bridge.getApiToken === "function") {
+      try {
+        const token = await bridge.getApiToken();
+        if (typeof token === "string" && token.trim()) return token.trim();
+      } catch (err) {
+        console.warn("读取桌面端 API 令牌失败：", err);
+      }
+    }
+    return getStoredApiToken();
+  }
+
+  async function apiFetch(url, options = {}) {
+    const token = await getApiToken();
+    const headers = { ...(options.headers || {}) };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    const resp = await fetch(url, { ...options, headers, cache: "no-store" });
+    if (resp.status === 401) {
+      const err = new Error(
+        token
+          ? "后端拒绝了本地 API 令牌（HTTP 401），请检查设置中的令牌是否与后端一致"
+          : "缺少本地 API 令牌（HTTP 401），请在设置中填写后端启动日志显示的令牌"
+      );
+      err.status = 401;
+      throw err;
+    }
+    return resp;
+  }
+
   async function fetchStatus() {
-    const resp = await fetch("/api/status", { cache: "no-store" });
+    const resp = await apiFetch("/api/status", { cache: "no-store" });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     return validateStatusPayload(await resp.json());
   }
 
   async function postRefresh(sources) {
-    const resp = await fetch("/api/refresh", {
+    const resp = await apiFetch("/api/refresh", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sources }),
-      cache: "no-store",
     });
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     return validateStatusPayload(await resp.json());
@@ -793,6 +844,15 @@
     fetchErrorEl.textContent = `${actionText}失败（${msg}），已保留上次成功的数据；${retryHint()}`;
   }
 
+  function maybeOpenTokenSettings(err) {
+    if (!err || err.status !== 401 || state.isDesktop) return;
+    openStandaloneSettingsModal();
+    setStandaloneStatus(
+      "读取后端数据需要本地 API 令牌：请填写后端启动日志中显示的令牌（或 .env 中的 API_LOCAL_TOKEN）。",
+      "error"
+    );
+  }
+
   // 页面加载时只读取一次后端缓存快照（不触发任何采集）。
   function loadCachedStatus() {
     if (state.inFlight) return state.inFlight;
@@ -805,6 +865,7 @@
         });
         return true;
       } catch (err) {
+        maybeOpenTokenSettings(err);
         markFailure(err, "读取 /api/status");
         return false;
       } finally {
@@ -829,6 +890,7 @@
         });
         return true;
       } catch (err) {
+        maybeOpenTokenSettings(err);
         markFailure(err, "刷新");
         return false;
       } finally {
@@ -848,9 +910,10 @@
       const n = Number(raw.autoRefreshIntervalSec);
       if (Number.isFinite(n)) {
         const rounded = Math.round(n);
-        if (rounded >= MIN_INTERVAL_SEC && rounded <= MAX_INTERVAL_SEC) {
-          out.autoRefreshIntervalSec = rounded;
-        }
+        out.autoRefreshIntervalSec = Math.min(
+          MAX_INTERVAL_SEC,
+          Math.max(MIN_INTERVAL_SEC, rounded)
+        );
       }
     }
     return out;
@@ -926,6 +989,7 @@
   const standaloneModal = document.getElementById("settings-modal");
   const standaloneAutoRefreshEl = document.getElementById("standalone-auto-refresh");
   const standaloneIntervalEl = document.getElementById("standalone-interval-sec");
+  const standaloneTokenEl = document.getElementById("standalone-api-token");
   const standaloneStatusEl = document.getElementById("standalone-settings-status");
   const standaloneSaveBtn = document.getElementById("standalone-settings-save");
   const standaloneCancelBtn = document.getElementById("standalone-settings-cancel");
@@ -952,6 +1016,7 @@
     standaloneIntervalEl.value = String(
       state.refreshSettings.autoRefreshIntervalSec || DEFAULT_REFRESH_SETTINGS.autoRefreshIntervalSec
     );
+    if (standaloneTokenEl) standaloneTokenEl.value = getStoredApiToken();
     syncStandaloneIntervalEnabled();
     setStandaloneStatus("");
     standaloneModal.hidden = false;
@@ -968,15 +1033,29 @@
       interval < MIN_INTERVAL_SEC ||
       interval > MAX_INTERVAL_SEC
     ) {
-      setStandaloneStatus(`刷新间隔需为 ${MIN_INTERVAL_SEC}–${MAX_INTERVAL_SEC} 之间的整数（秒）。`, "error");
+      setStandaloneStatus(
+        `刷新间隔需为 ${MIN_INTERVAL_SEC}–${MAX_INTERVAL_SEC} 之间的整数（秒）；下限 ${MIN_INTERVAL_SEC} 秒用于避免过于频繁地触发采集（如 TuziAPI 滑块验证码可能触发 429/账号风控）。`,
+        "error"
+      );
       standaloneIntervalEl.focus();
       return;
     }
+    const token = standaloneTokenEl ? standaloneTokenEl.value.trim() : getStoredApiToken();
+    if (!token) {
+      setStandaloneStatus(
+        "请填写本地 API 令牌（后端启动日志中显示，或 .env 中的 API_LOCAL_TOKEN）。",
+        "error"
+      );
+      if (standaloneTokenEl) standaloneTokenEl.focus();
+      return;
+    }
+    setStoredApiToken(token);
     applyRefreshSettings(
       { autoRefresh: standaloneAutoRefreshEl.checked, autoRefreshIntervalSec: interval },
       { persistLocal: true }
     );
     closeStandaloneSettingsModal();
+    if (!state.isDesktop) loadCachedStatus();
   }
 
   function bindStandaloneSettingsModal() {
@@ -1048,6 +1127,22 @@
   }
 
   function init() {
+    // 浏览器独立模式支持首次用 ?token=<token> 打开页面，保存到 localStorage
+    // 后立即从地址栏移除，方便把启动日志中的令牌粘贴一次即可。
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const urlToken = params.get("token");
+      if (urlToken && urlToken.trim()) {
+        setStoredApiToken(urlToken.trim());
+        params.delete("token");
+        const qs = params.toString();
+        const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
+        window.history.replaceState(null, "", cleanUrl);
+      }
+    } catch (err) {
+      /* 忽略地址栏解析/替换失败 */
+    }
+
     state.isDesktop = !!(window.mtsDesktop && typeof window.mtsDesktop === "object");
     state.visibility = loadVisibility();
     // Electron 中的自动刷新设置以 settings.json 为准（等待 IPC 读取）；

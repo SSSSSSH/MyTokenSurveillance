@@ -65,7 +65,27 @@
       </label>
       <div class="settings-interval">
         <label for="standalone-interval-sec">刷新间隔（秒）</label>
-        <input id="standalone-interval-sec" type="number" min="1" max="86400" step="1" inputmode="numeric" value="60" />
+        <input
+          id="standalone-interval-sec"
+          type="number"
+          min="15"
+          max="86400"
+          step="1"
+          inputmode="numeric"
+          value="60"
+          title="最小 15 秒：避免过于频繁触发采集（如 TuziAPI 滑块验证码可能触发 429/账号风控）"
+        />
+      </div>
+      <p class="settings-dialog-hint">15–86400 秒；下限 15 秒用于避免过于频繁地触发采集（如 TuziAPI 验证码 429/账号风控）。</p>
+      <div class="settings-interval settings-token">
+        <label for="standalone-api-token">后端 API 令牌</label>
+        <input
+          id="standalone-api-token"
+          type="password"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="启动日志中显示的令牌，或 .env 的 API_LOCAL_TOKEN"
+        />
       </div>
       <div id="standalone-settings-status" class="settings-status" role="status" aria-live="polite"></div>
       <div class="settings-dialog-actions">

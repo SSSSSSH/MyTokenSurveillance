@@ -14,7 +14,8 @@
   const saveBtn = document.getElementById("save-btn");
   const cancelBtn = document.getElementById("cancel-btn");
 
-  const MIN_SEC = 1;
+  // 与主进程一致的下限：避免高频采集触发 TuziAPI 验证码 429/账号风控。
+  const MIN_SEC = 15;
   const MAX_SEC = 86400;
 
   function setStatus(text, kind) {
@@ -54,7 +55,10 @@
     const raw = intervalEl.value.trim();
     const interval = Number(raw);
     if (!raw || !Number.isFinite(interval) || !Number.isInteger(interval) || interval < MIN_SEC || interval > MAX_SEC) {
-      setStatus(`刷新间隔需为 ${MIN_SEC}–${MAX_SEC} 之间的整数（秒）。`, "error");
+      setStatus(
+        `刷新间隔需为 ${MIN_SEC}–${MAX_SEC} 之间的整数（秒）；下限 ${MIN_SEC} 秒用于避免过于频繁地触发采集（如 TuziAPI 滑块验证码可能触发 429/账号风控）。`,
+        "error"
+      );
       intervalEl.focus();
       return;
     }

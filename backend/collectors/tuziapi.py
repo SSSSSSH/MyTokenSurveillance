@@ -76,6 +76,7 @@ import base64
 import io
 import math
 import os
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -96,6 +97,14 @@ DEFAULT_UNIT = "CNY"
 DEFAULT_QUOTA_PER_UNIT = 500000.0
 DEFAULT_USD_EXCHANGE_RATE = 0.7
 
+# In-memory login/CAPTCHA backoff: after a failed slider-CAPTCHA or login
+# attempt, do not touch the CAPTCHA/login endpoints again until this cooldown
+# expires, even if another poll arrives immediately. Stops misconfigured
+# clients from hammering TuziAPI into HTTP 429 / account risk-control flags.
+LOGIN_FAILURE_COOLDOWN_SECONDS = 45.0
+LOGIN_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+_login_cooldown_until: float = 0.0
+
 # In-memory only (process lifetime), never written to disk:
 #   {"token": str, "user_id": str, "cookies": {name: value}}
 _cached_auth: Dict[str, Any] = {}
@@ -107,6 +116,20 @@ def _get_auth_lock() -> asyncio.Lock:
     if _auth_lock is None:
         _auth_lock = asyncio.Lock()
     return _auth_lock
+
+
+def _cooldown_remaining() -> float:
+    return max(0.0, _login_cooldown_until - time.monotonic())
+
+
+def _start_login_cooldown(seconds: float) -> None:
+    global _login_cooldown_until
+    _login_cooldown_until = time.monotonic() + max(0.0, seconds)
+
+
+def _clear_login_cooldown() -> None:
+    global _login_cooldown_until
+    _login_cooldown_until = 0.0
 
 
 async def collect() -> CollectorResult:
@@ -182,11 +205,33 @@ async def collect() -> CollectorResult:
                     _cached_auth.pop("cookies", None)
 
                 # 2) Log in with email + password (solving the slider CAPTCHA).
+                # Back off after a failed login/CAPTCHA attempt so we never
+                # re-solve the CAPTCHA on the very next poll.
+                remaining = _cooldown_remaining()
+                if remaining > 0:
+                    return error_result(
+                        SOURCE_NAME,
+                        unit=DEFAULT_UNIT,
+                        error=(
+                            "TuziAPI rate-limit cooldown active: "
+                            f"{remaining:.0f}s remaining after a failed login/CAPTCHA "
+                            "attempt; not retrying yet."
+                        ),
+                        raw={
+                            "reason": "rate_limit_cooldown",
+                            "retry_after_s": round(remaining, 1),
+                        },
+                    )
                 login_error, _login_data = await _login_and_cache(
                     client, login_email, login_password
                 )
                 if login_error:
+                    if "429" in login_error or "rate-limit" in login_error.lower():
+                        _start_login_cooldown(LOGIN_RATE_LIMIT_COOLDOWN_SECONDS)
+                    else:
+                        _start_login_cooldown(LOGIN_FAILURE_COOLDOWN_SECONDS)
                     return error_result(SOURCE_NAME, unit=DEFAULT_UNIT, error=login_error)
+                _clear_login_cooldown()
 
                 # 3) Fetch /api/user/self, preferring the cached system token.
                 token = _cached_auth.get("token")
@@ -337,7 +382,15 @@ def _parse_self(payload: dict) -> CollectorResult:
 
     balance_cny = data.get("balance_cny")
     if isinstance(balance_cny, (int, float)) and not isinstance(balance_cny, bool):
-        return ok_result(SOURCE_NAME, value=float(balance_cny), unit="CNY", raw=raw)
+        balance_value = float(balance_cny)
+        if not math.isfinite(balance_value):
+            return error_result(
+                SOURCE_NAME,
+                unit=DEFAULT_UNIT,
+                error=f"TuziAPI returned a non-finite balance_cny value: {balance_cny!r}",
+                raw=raw,
+            )
+        return ok_result(SOURCE_NAME, value=balance_value, unit="CNY", raw=raw)
 
     # Older server response without the pre-converted balance_cny field:
     # derive CNY from raw quota using the site's conversion factors.
@@ -350,16 +403,30 @@ def _parse_self(payload: dict) -> CollectorResult:
             error=f"unexpected response shape (expected data.balance_cny or data.quota): {exc}",
             raw={"keys": sorted(data.keys())},
         )
+    if not math.isfinite(quota_units):
+        return error_result(
+            SOURCE_NAME,
+            unit=DEFAULT_UNIT,
+            error=f"TuziAPI returned a non-finite quota value: {data.get('quota')!r}",
+            raw=raw,
+        )
 
     quota_per_unit = _read_quota_per_unit()
     exchange_rate = _read_exchange_rate()
     try:
         value = quota_units / quota_per_unit * exchange_rate
-    except (ZeroDivisionError, TypeError, ValueError) as exc:
+    except (ZeroDivisionError, OverflowError, TypeError, ValueError) as exc:
         return error_result(
             SOURCE_NAME,
             unit=DEFAULT_UNIT,
             error=f"could not convert raw quota to CNY: {exc}",
+            raw=raw,
+        )
+    if not math.isfinite(value):
+        return error_result(
+            SOURCE_NAME,
+            unit=DEFAULT_UNIT,
+            error=f"could not convert raw quota to a finite CNY value (got {value!r})",
             raw=raw,
         )
     return ok_result(SOURCE_NAME, value=value, unit="CNY", raw=raw)
@@ -677,7 +744,7 @@ def _read_quota_per_unit() -> float:
         return DEFAULT_QUOTA_PER_UNIT
     try:
         parsed = float(raw)
-        return parsed if parsed > 0 else DEFAULT_QUOTA_PER_UNIT
+        return parsed if math.isfinite(parsed) and parsed > 0 else DEFAULT_QUOTA_PER_UNIT
     except ValueError:
         return DEFAULT_QUOTA_PER_UNIT
 
@@ -689,7 +756,7 @@ def _read_exchange_rate() -> float:
         return DEFAULT_USD_EXCHANGE_RATE
     try:
         parsed = float(raw)
-        return parsed if parsed > 0 else DEFAULT_USD_EXCHANGE_RATE
+        return parsed if math.isfinite(parsed) and parsed > 0 else DEFAULT_USD_EXCHANGE_RATE
     except ValueError:
         return DEFAULT_USD_EXCHANGE_RATE
 

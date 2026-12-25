@@ -667,6 +667,31 @@ body {
   cursor: not-allowed;
 }
 
+.settings-interval.settings-token {
+  align-items: stretch;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.settings-interval input[type="password"],
+.settings-interval input[type="text"] {
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--card-border);
+  background: #0f1524;
+  color: var(--text-primary);
+  font-size: 0.86rem;
+  font-family: inherit;
+  outline: none;
+}
+
+.settings-interval input[type="password"]:focus,
+.settings-interval input[type="text"]:focus {
+  border-color: var(--ok-accent);
+  box-shadow: 0 0 0 2px rgba(52, 209, 127, 0.18);
+}
+
 .settings-status {
   min-height: 18px;
   font-size: 0.78rem;

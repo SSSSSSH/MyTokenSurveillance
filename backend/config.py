@@ -40,3 +40,10 @@ CACHE_FILE_PATH: str = os.environ.get("CACHE_FILE_PATH", "data/snapshot_cache.js
 # Host/port for uvicorn when run via the start scripts.
 HOST: str = os.environ.get("HOST", "127.0.0.1")
 PORT: int = _get_int("PORT", 8000)
+
+# Shared-secret token protecting the local API (/api/status, /api/refresh).
+# The Electron main process generates one (or reuses this value from .env)
+# and passes it to the backend via the child-process environment. When empty
+# in standalone mode, the backend generates a random token at startup and
+# prints it to the terminal/log; see backend/main.py.
+API_LOCAL_TOKEN: str = (os.environ.get("API_LOCAL_TOKEN") or "").strip()

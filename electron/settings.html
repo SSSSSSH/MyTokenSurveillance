@@ -218,8 +218,17 @@
 
     <div class="interval-row">
       <label for="interval-sec">刷新间隔（秒）</label>
-      <input id="interval-sec" type="number" min="1" max="86400" step="1" inputmode="numeric" value="60" />
-      <span class="range-hint">1–86400 秒，仅刷新当前显示的数据源</span>
+      <input
+        id="interval-sec"
+        type="number"
+        min="15"
+        max="86400"
+        step="1"
+        inputmode="numeric"
+        value="60"
+        title="最小 15 秒：避免过于频繁地触发采集（如 TuziAPI 滑块验证码可能触发 429/账号风控）"
+      />
+      <span class="range-hint" title="最小 15 秒：避免过于频繁地触发采集（如 TuziAPI 滑块验证码可能触发 429/账号风控）">15–86400 秒（下限用于避免频繁触发 TuziAPI 验证码/429 风控），仅刷新当前显示的数据源</span>
     </div>
   </section>
 

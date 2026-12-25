@@ -33,6 +33,7 @@ unit CNY. No parsing changes were needed.
 
 from __future__ import annotations
 
+import math
 import os
 
 import httpx
@@ -97,6 +98,14 @@ async def collect() -> CollectorResult:
             SOURCE_NAME,
             unit=DEFAULT_UNIT,
             error=f"unexpected response shape: {exc}",
+            raw=data,
+        )
+
+    if not math.isfinite(value):
+        return error_result(
+            SOURCE_NAME,
+            unit=unit,
+            error=f"DeepSeek returned a non-finite balance value: {value!r}",
             raw=data,
         )
 
